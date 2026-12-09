@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -62,8 +63,12 @@ type wecomTokenOverflowPendingState struct {
 	Content     string
 	Attachments []opencode.Attachment
 	Metadata    map[string]string
-	CreatedAt   time.Time
-	Executing   bool // 标记 executeTokenOverflowDecision 是否已在执行中
+	// DeliveryID is the transport identity of the request that overflowed.
+	// The recovery re-dispatch reuses it so the archive records one turn with
+	// a second attempt instead of a duplicate user request.
+	DeliveryID string
+	CreatedAt  time.Time
+	Executing  bool // 标记 executeTokenOverflowDecision 是否已在执行中
 }
 
 // NewHandler wires the adapter with an OpenCode client instance.
@@ -247,6 +252,23 @@ func (h *Handler) dispatch(ctx context.Context, env callbackEnvelope, msg wecomI
 	if msg.MsgType == "text" && (content == "/status" || content == "状态") {
 		return h.handleStatus(userID)
 	}
+	if msg.MsgType == "text" && (content == "/sessions" || content == "/list") {
+		return h.handleSessions(ctx, userID)
+	}
+	if msg.MsgType == "text" && (content == "/switch" || strings.HasPrefix(content, "/switch ")) {
+		selector := strings.TrimSpace(strings.TrimPrefix(content, "/switch"))
+		return h.handleSwitch(ctx, userID, threadID, selector)
+	}
+	if msg.MsgType == "text" && (content == "/release" || content == "/unclaim" ||
+		strings.HasPrefix(content, "/release ") || strings.HasPrefix(content, "/unclaim ")) {
+		selector := strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(content, "/release"), "/unclaim"))
+		return h.handleRelease(ctx, userID, selector)
+	}
+
+	if msg.MsgType == "text" && (content == "/transfer" || strings.HasPrefix(content, "/transfer ")) {
+		args := strings.TrimSpace(strings.TrimPrefix(content, "/transfer"))
+		return h.handleTransfer(ctx, userID, args)
+	}
 	if msg.MsgType == "text" && (content == "/summary" || content == "压缩" || content == "总结") {
 		return h.handleSummary(userID)
 	}
@@ -268,12 +290,30 @@ func (h *Handler) dispatch(ctx context.Context, env callbackEnvelope, msg wecomI
 	// normal message  streaming session
 	sessionID, _ := h.adapter.GetSessionForUser(userID)
 
-	// Collect streamed chunks and return the combined reply.
 	var mu sync.Mutex
-	var chunks []string
-	var thinking strings.Builder
-	var meta []string
+	var result strings.Builder
+	delivered := false
+	deliverResult := func(text string) error {
+		if delivered || strings.TrimSpace(text) == "" {
+			return nil
+		}
+		sendCtx, cancelSend := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancelSend()
+		if err := h.SendMessage(sendCtx, "wecom", userID, text); err != nil {
+			return err
+		}
+		delivered = true
+		return nil
+	}
 	sessionMapped := false
+	sendNow := func(text string) error {
+		if strings.TrimSpace(text) == "" {
+			return nil
+		}
+		sendCtx, cancelSend := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancelSend()
+		return h.SendMessage(sendCtx, "wecom", userID, text)
+	}
 
 	sendCtx, cancel := context.WithTimeout(context.Background(), 20*time.Minute)
 	defer cancel()
@@ -306,14 +346,17 @@ func (h *Handler) dispatch(ctx context.Context, env callbackEnvelope, msg wecomI
 	}
 
 	response, err := h.client.SendMessageStreaming(sendCtx, opencode.MessagePayload{
-		Channel:     "wecom",
-		UserID:      userID,
-		ThreadID:    threadID,
-		SessionID:   sessionID,
-		Content:     sendContent,
-		Streaming:   true,
-		Attachments: msg.Attachments,
-		Metadata:    metadata,
+		DeliveryID:      env.MsgID,
+		OriginalContent: &content,
+		Channel:         "wecom",
+		UserID:          userID,
+		ThreadID:        threadID,
+		SessionID:       sessionID,
+		Content:         sendContent,
+		Streaming:       true,
+		ResultOnly:      true,
+		Attachments:     msg.Attachments,
+		Metadata:        metadata,
 	}, func(chunk string) error {
 		if h.isTokenOverflowErrorText(chunk) {
 			state := &wecomTokenOverflowPendingState{
@@ -323,6 +366,7 @@ func (h *Handler) dispatch(ctx context.Context, env callbackEnvelope, msg wecomI
 				Content:     sendContent,
 				Attachments: append([]opencode.Attachment(nil), msg.Attachments...),
 				Metadata:    cloneStringMap(metadata),
+				DeliveryID:  env.MsgID,
 				CreatedAt:   time.Now(),
 			}
 			if state.SessionID == "" {
@@ -341,61 +385,21 @@ func (h *Handler) dispatch(ctx context.Context, env callbackEnvelope, msg wecomI
 			sessionMapped = true
 			return nil
 		}
-		if chunk == opencode.FlushSignal {
-			return nil
+		if text, ok := strings.CutPrefix(chunk, opencode.QuestionSignalPrefix); ok {
+			return sendNow(text)
 		}
-		if strings.HasPrefix(chunk, opencode.ThinkingSignalPrefix) {
-			delta := strings.TrimPrefix(chunk, opencode.ThinkingSignalPrefix)
-			if strings.TrimSpace(delta) == "" {
-				return nil
-			}
-			mu.Lock()
-			thinking.WriteString(delta)
-			mu.Unlock()
-			return nil
-		}
-		if strings.HasPrefix(chunk, opencode.ToolSignalPrefix) {
-			msg := strings.TrimSpace(strings.TrimPrefix(chunk, opencode.ToolSignalPrefix))
-			if msg != "" {
-				mu.Lock()
-				meta = append(meta, msg)
-				mu.Unlock()
-			}
-			return nil
-		}
-		if strings.HasPrefix(chunk, opencode.StepSignalPrefix) {
-			msg := strings.TrimSpace(strings.TrimPrefix(chunk, opencode.StepSignalPrefix))
-			if msg != "" {
-				mu.Lock()
-				meta = append(meta, msg)
-				mu.Unlock()
-			}
-			return nil
-		}
-		if strings.HasPrefix(chunk, opencode.TodoSignalPrefix) {
-			msg := strings.TrimSpace(strings.TrimPrefix(chunk, opencode.TodoSignalPrefix))
-			if msg != "" {
-				mu.Lock()
-				meta = append(meta, msg)
-				mu.Unlock()
-			}
-			return nil
-		}
-		if strings.HasPrefix(chunk, opencode.QuestionSignalPrefix) || strings.HasPrefix(chunk, opencode.WaitHintSignalPrefix) {
-			msg := strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(chunk, opencode.QuestionSignalPrefix), opencode.WaitHintSignalPrefix))
-			if msg != "" {
-				mu.Lock()
-				meta = append(meta, msg)
-				mu.Unlock()
-			}
-			return nil
-		}
-		if chunk == "" {
-			return nil
+		// Todo progress is the user's task checklist, not intermediate
+		// reasoning: send it immediately instead of folding it into the final
+		// answer, so the user sees progress while the task runs.
+		if text, ok := strings.CutPrefix(chunk, opencode.TodoSignalPrefix); ok {
+			return sendNow(text)
 		}
 		mu.Lock()
-		chunks = append(chunks, chunk)
-		mu.Unlock()
+		defer mu.Unlock()
+		if chunk == opencode.FlushSignal {
+			return deliverResult(result.String())
+		}
+		result.WriteString(chunk)
 		return nil
 	})
 	if err != nil {
@@ -417,34 +421,14 @@ func (h *Handler) dispatch(ctx context.Context, env callbackEnvelope, msg wecomI
 	}
 
 	mu.Lock()
-	reply := strings.Join(chunks, "")
-	thinkingText := strings.TrimSpace(thinking.String())
-	metaText := strings.TrimSpace(strings.Join(meta, "\n"))
-	mu.Unlock()
-
-	if reply != "" {
-		if thinkingText != "" {
-			reply = "思考过程:\n" + thinkingText + "\n\n" + reply
-		}
-		if metaText != "" {
-			reply = reply + "\n\n中间过程:\n" + metaText
-		}
-	}
-
-	// Fall back to the synchronous reply field if no chunks were streamed.
+	defer mu.Unlock()
+	reply := result.String()
 	if reply == "" {
 		reply = response.Reply
 	}
-	if reply == "" && thinkingText != "" {
-		reply = "思考过程:\n" + thinkingText
+	if err := deliverResult(reply); err != nil {
+		return "", err
 	}
-	if reply == "" && metaText != "" {
-		reply = "中间过程:\n" + metaText
-	}
-	if reply == "" {
-		reply = " 处理完成"
-	}
-	_ = h.SendMessage(ctx, "wecom", userID, reply)
 	return reply, nil
 }
 
@@ -1022,6 +1006,10 @@ func (h *Handler) handleHelp() (string, error) {
 /diff 或 变更      - 查看本次会话的文件变更摘要
 /abort 或 停止     - 中止正在运行的任务
 /status 或 状态    - 查看当前会话状态
+/sessions 或 /list - 列出我的会话
+/switch <序号>     - 切换到指定会话继续
+/release           - 解除 TUI 会话认领（之后可在 TUI 里 /rename）
+/transfer <渠道>   - 把 TUI 会话直接转交到别的渠道（不用回 TUI）
 /summary 或 压缩   - 压缩会话上下文（释放token空间）
 /devcore           - 查看 Dev Core 状态
 /devcore <自然语言偏好> - 直接设置并开启 Dev Core
@@ -1180,6 +1168,207 @@ func (h *Handler) handleStatus(userID string) (string, error) {
 		status += "\n\n— 实时诊断 —\n" + diag
 	}
 	return status, nil
+}
+
+// handleSessions lists the sessions owned by this user and tells them how to
+// resume one. Ownership is filtered by the "[channel:userID]" title prefix, so
+// one user never sees another user's conversations.
+//
+// Each row leads with a derived preview rather than the stored title: the title
+// is "[channel:userID] <threadID>", so what survives prefix stripping is an
+// opaque chat identifier that tells the user nothing about the conversation.
+func (h *Handler) handleSessions(ctx context.Context, userID string) (string, error) {
+	sessions, err := h.client.ListSessionsForUser(ctx, "wecom", userID)
+	if err != nil {
+		return fmt.Sprintf("❌ 获取会话列表失败: %v", err), err
+	}
+
+	if len(sessions) == 0 {
+		return "📝 暂无会话\n\n发送消息即可创建第一个会话", nil
+	}
+
+	// Only the rows that will be rendered need a preview; each one costs a
+	// history fetch, so the bound is applied before deriving them.
+	h.client.FillSessionPreviews(ctx, sessions, base.MaxSessionListRows)
+
+	current, _ := h.adapter.GetSessionForUser(userID)
+
+	var msgBuilder strings.Builder
+	msgBuilder.WriteString(fmt.Sprintf("📝 我的会话 (%d个，按更新时间排序):\n\n", len(sessions)))
+
+	shown := sessions
+	if len(shown) > base.MaxSessionListRows {
+		shown = shown[:base.MaxSessionListRows]
+	}
+
+	for i, session := range shown {
+		marker := "  "
+		if session.ID == current {
+			marker = "▶ "
+		}
+		label := session.Title
+		if session.Preview != "" {
+			label = session.Preview
+		}
+		msgBuilder.WriteString(fmt.Sprintf("%s%d. %s\n", marker, i+1, label))
+		msgBuilder.WriteString(fmt.Sprintf("     ID: %s\n", session.ID[:min(8, len(session.ID))]))
+		msgBuilder.WriteString(fmt.Sprintf("     更新: %s\n", session.Updated.Format("2006-01-02 15:04")))
+		msgBuilder.WriteString("\n")
+	}
+
+	if len(sessions) > len(shown) {
+		msgBuilder.WriteString(fmt.Sprintf("\n💡 只显示最近%d个会话", len(shown)))
+	}
+	msgBuilder.WriteString("\n💡 发送 /switch <序号> 继续某个会话")
+
+	return msgBuilder.String(), nil
+}
+
+// handleSwitch resumes one of the user's own sessions.
+//
+// The switch itself is transactional and shared with the other channels
+// (opencode.Client.SwitchSession): it updates both session maps, pauses the
+// other claims this chat is mirroring, and restores a claim when the target was
+// adopted from the TUI. Doing that here by hand is what used to leave a failed
+// switch reporting success while the chat pointed at a session whose delivery
+// metadata had already been deleted.
+//
+// WeCom stores no per-session delivery context — SendMessage resolves the app
+// chat from the user — so ChannelData is empty.
+func (h *Handler) handleSwitch(ctx context.Context, userID, threadID, selector string) (string, error) {
+	if strings.TrimSpace(selector) == "" {
+		return "❌ 用法: /switch <序号|会话ID前缀>\n\n先发送 /sessions 查看可选的会话", nil
+	}
+
+	result, err := h.client.SwitchSession(ctx, opencode.SessionSwitchRequest{
+		Channel:  "wecom",
+		UserID:   userID,
+		ThreadID: threadID,
+		Selector: selector,
+	})
+	if err != nil {
+		if errors.Is(err, opencode.ErrSessionNotOwned) || errors.Is(err, opencode.ErrSessionBusy) {
+			return opencode.SwitchFailureMessage(selector, err), nil
+		}
+		return opencode.SwitchFailureMessage(selector, err), err
+	}
+	return result.Message(), nil
+}
+
+// handleRelease stops mirroring a claimed TUI session into this chat and strips
+// its "[channel:userID]" title prefix.
+//
+// Stripping the prefix is what makes the release stick. AutoClaimFromTitle keys
+// on that prefix, so leaving it in place would let the next session.updated
+// event re-claim the session immediately. It is also what lets the user /rename
+// the session to a different channel afterwards.
+//
+// A session the gateway created itself is refused: it carries the same prefix
+// but is not in claimedSessions, and stripping its prefix would remove it from
+// ListSessionsForUser — the user would lose it from /sessions.
+func (h *Handler) handleRelease(ctx context.Context, userID, selector string) (string, error) {
+	sessionID, ok := h.adapter.GetSessionForUser(userID)
+	if strings.TrimSpace(selector) != "" {
+		resolved, err := h.client.ResolveUserSession(ctx, "wecom", userID, selector)
+		if err != nil {
+			if errors.Is(err, opencode.ErrSessionNotOwned) {
+				return fmt.Sprintf("❌ 找不到会话 %q\n\n发送 /sessions 查看你自己的会话列表", selector), nil
+			}
+			return fmt.Sprintf("❌ 解除认领失败: %v", err), err
+		}
+		sessionID = resolved.ID
+		ok = true
+	}
+	if !ok || sessionID == "" {
+		return "ℹ️ 当前没有活跃的会话\n\n发送消息将自动创建新会话", nil
+	}
+
+	if !h.client.IsClaimedSession(sessionID) {
+		return fmt.Sprintf("ℹ️ 会话 %s 不是从 TUI 认领的，无需解除\n\n（网关自己创建的会话不能解除，否则会从 /sessions 里消失）",
+			sessionID[:min(8, len(sessionID))]), nil
+	}
+
+	title, err := h.client.UnclaimSession(ctx, sessionID)
+	if err != nil {
+		return fmt.Sprintf("❌ 解除认领失败: %v", err), err
+	}
+
+	// Drop this chat's binding so the next message starts a fresh session
+	// instead of silently continuing one that is no longer mirrored here.
+	if current, bound := h.adapter.GetSessionForUser(userID); bound && current == sessionID {
+		h.adapter.ClearSessionForUser(userID)
+	}
+
+	log.Printf("wecom: /release user=%s session=%s", userID, sessionID[:min(8, len(sessionID))])
+	return fmt.Sprintf("✅ 已解除认领\n\nID: %s\n标题: %s\n\n💡 现在可以在 TUI 里 /rename 成别的渠道，例如 [feishu] 原标题",
+		sessionID[:min(8, len(sessionID))], title), nil
+}
+
+// handleTransfer moves a claimed TUI session to another chat channel without
+// going back to the TUI.
+//
+// It is the chat-side equivalent of /rename: the session keeps its history and
+// its ID, only the ownership prefix changes. The heavy lifting (release, title
+// rewrite, re-claim) lives in Client.TransferSession so all four adapters share
+// one implementation.
+//
+// The target user must have sent at least one message to that channel's bot,
+// otherwise the platform has no delivery target for them. That precondition is
+// the same one /rename has, and it cannot be checked from here.
+func (h *Handler) handleTransfer(ctx context.Context, userID, args string) (string, error) {
+	fields := strings.Fields(args)
+	if len(fields) == 0 {
+		return "用法: /transfer <渠道>[:<用户ID>] [序号|会话ID前缀]\n\n" +
+			"例如:\n/transfer feishu\n/transfer dingtalk:manager123\n/transfer wechat 2", nil
+	}
+
+	channel, targetUser, _ := strings.Cut(fields[0], ":")
+	channel = strings.ToLower(strings.TrimSpace(channel))
+	targetUser = strings.TrimSpace(targetUser)
+	selector := ""
+	if len(fields) > 1 {
+		selector = fields[1]
+	}
+
+	sessionID, ok := h.adapter.GetSessionForUser(userID)
+	if selector != "" {
+		resolved, err := h.client.ResolveUserSession(ctx, "wecom", userID, selector)
+		if err != nil {
+			if errors.Is(err, opencode.ErrSessionNotOwned) {
+				return fmt.Sprintf("❌ 找不到会话 %q\n\n发送 /sessions 查看你自己的会话列表", selector), nil
+			}
+			return fmt.Sprintf("❌ 转交失败: %v", err), err
+		}
+		sessionID = resolved.ID
+		ok = true
+	}
+	if !ok || sessionID == "" {
+		return "ℹ️ 当前没有活跃的会话\n\n发送消息将自动创建新会话", nil
+	}
+
+	if !h.client.IsClaimedSession(sessionID) {
+		return fmt.Sprintf(
+			"ℹ️ 会话 %s 不是从 TUI 认领的，不能转交\n\n（网关自己创建的会话已经绑定在本渠道，转交会让它从 /sessions 里消失）",
+			sessionID[:min(8, len(sessionID))]), nil
+	}
+
+	title, err := h.client.TransferSession(ctx, sessionID, channel, targetUser)
+	if err != nil {
+		return fmt.Sprintf("❌ 转交失败: %v", err), err
+	}
+
+	// Drop this chat's binding so the next message starts a fresh session
+	// instead of silently continuing one that now belongs to another channel.
+	if !h.client.IsClaimedSessionFor(sessionID, "wecom", userID) {
+		if current, bound := h.adapter.GetSessionForUser(userID); bound && current == sessionID {
+			h.adapter.ClearSessionForUser(userID)
+		}
+	}
+
+	log.Printf("wecom: /transfer user=%s session=%s -> %s/%s",
+		userID, sessionID[:min(8, len(sessionID))], channel, targetUser)
+	return fmt.Sprintf("✅ 已转交到 %s\n\nID: %s\n标题: %s\n\n💡 目标用户需要先给 %s 的 bot 发过至少一条消息，否则那边收不到输出",
+		channel, sessionID[:min(8, len(sessionID))], title, channel), nil
 }
 
 func (h *Handler) handleSummary(userID string) (string, error) {
@@ -1412,7 +1601,14 @@ func (h *Handler) executeTokenOverflowDecision(ctx context.Context, userID, deci
 	}
 
 	// 使用流式模式重试，避免长时间阻塞无反馈
+	var retryMu sync.Mutex
 	var retryReply strings.Builder
+	delivered := false
+	sendRetryText := func(text string) error {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		return h.SendMessage(ctx, "wecom", state.UserID, text)
+	}
 	retryCallback := func(chunk string) error {
 		trimmed := strings.TrimSpace(chunk)
 		if trimmed == "" {
@@ -1422,32 +1618,40 @@ func (h *Handler) executeTokenOverflowDecision(ctx context.Context, userID, deci
 			h.adapter.MapUserToSession(state.UserID, trimmed)
 			return nil
 		}
-		if strings.HasPrefix(chunk, opencode.ThinkingSignalPrefix) {
-			return nil
+		if text, ok := strings.CutPrefix(chunk, opencode.QuestionSignalPrefix); ok {
+			return sendRetryText(text)
 		}
+		if text, ok := strings.CutPrefix(chunk, opencode.TodoSignalPrefix); ok {
+			return sendRetryText(text)
+		}
+		retryMu.Lock()
+		defer retryMu.Unlock()
 		if chunk == opencode.FlushSignal {
-			return nil
-		}
-		// Strip signal prefixes so they don't leak into the reply
-		for _, p := range []string{opencode.ToolSignalPrefix, opencode.StepSignalPrefix, opencode.TodoSignalPrefix, opencode.QuestionSignalPrefix, opencode.WaitHintSignalPrefix} {
-			if strings.HasPrefix(chunk, p) {
-				chunk = strings.TrimPrefix(chunk, p)
-				break
+			if !delivered && strings.TrimSpace(retryReply.String()) != "" {
+				if err := sendRetryText(retryReply.String()); err != nil {
+					log.Printf("wecom: retry final send failed: %v", err)
+					return err
+				}
+				delivered = true
 			}
+			return nil
 		}
 		retryReply.WriteString(chunk)
 		return nil
 	}
 
 	response, err := h.client.SendMessageStreaming(runCtx, opencode.MessagePayload{
-		Channel:     "wecom",
-		UserID:      state.UserID,
-		ThreadID:    state.ThreadID,
-		SessionID:   state.SessionID,
-		Content:     state.Content,
-		Streaming:   true,
-		Attachments: append([]opencode.Attachment(nil), state.Attachments...),
-		Metadata:    cloneStringMap(state.Metadata),
+		DeliveryID:      state.DeliveryID,
+		RetryOfDelivery: state.DeliveryID != "",
+		Channel:         "wecom",
+		UserID:          state.UserID,
+		ThreadID:        state.ThreadID,
+		SessionID:       state.SessionID,
+		Content:         state.Content,
+		Streaming:       true,
+		ResultOnly:      true,
+		Attachments:     append([]opencode.Attachment(nil), state.Attachments...),
+		Metadata:        cloneStringMap(state.Metadata),
 	}, retryCallback)
 	if err != nil {
 		h.clearTokenOverflowPending(userID)
@@ -1459,12 +1663,14 @@ func (h *Handler) executeTokenOverflowDecision(ctx context.Context, userID, deci
 	}
 
 	h.clearTokenOverflowPending(userID)
+	retryMu.Lock()
+	defer retryMu.Unlock()
+	if delivered || response.Deferred {
+		return "", nil
+	}
 	finalReply := strings.TrimSpace(retryReply.String())
 	if finalReply == "" {
 		finalReply = strings.TrimSpace(response.Reply)
-	}
-	if finalReply == "" {
-		finalReply = "✅ 已完成重试，本次没有可直接返回的文本内容。"
 	}
 	return finalReply, nil
 }

@@ -29,7 +29,7 @@
 
 ### 4. 自然语言调度层（NLScheduleService）
 - ✅ 三端统一（DingTalk/Feishu/WeCom）
-- ✅ 自然语言意图识别（创建/列表/详情/启停/删除/试运行）
+- ✅ 自然语言意图识别（创建/列表/详情/启停/删除/试运行/修改）
 - ✅ 写操作草稿确认（确认/取消）
 - ✅ 通过 adapter 元数据回写来源上下文
 
@@ -41,6 +41,12 @@
 1. 首次命中写操作 -> 返回草稿
 2. 用户回复 `确认`/`yes`/`1` -> 执行
 3. 用户回复 `取消`/`no`/`0` -> 丢弃
+
+修改任务：
+- 触发词：`改到` / `改成` / `改为` / `修改任务` / `更新任务` / `调整任务` / `reschedule`
+- 只需说明要改的部分，未提及的字段保持原值；任务 ID 不变
+- 必须能解析出新的执行时间，否则草稿会标注“未解析出新的执行时间”
+- 目标任务按任务 ID 或名称匹配；匹配不到或匹配到多个时，确认阶段会给出对应的修正提示
 
 ### 3. Webhook API
 - ✅ RESTful API接口
@@ -257,13 +263,51 @@ GET /health
 
 ```go
 TaskSchedulerConfig{
-    MaxConcurrentTasks: 10,              // 最大并发任务数
-    MaxQueueSize:       1000,            // 最大队列长度
-    SessionPoolSize:    20,              // Session池大小
-    TaskTimeout:        30 * time.Minute,// 任务超时时间
-    CleanupInterval:    1 * time.Hour,   // 清理间隔
+    MaxConcurrentTasks:   10,               // 最大并发任务数
+    MaxQueueSize:         1000,             // 最大队列长度
+    SessionPoolSize:      20,               // Session池大小
+    TaskTimeout:          30 * time.Minute, // 任务超时时间（Task.Timeout 为 0 时生效）
+    CleanupInterval:      1 * time.Hour,    // 清理间隔
+    CronBusyWaitTimeout:  2 * time.Minute,  // cron 提交前等待服务端会话回到 idle 的上限
+    RetryBackoffBase:     5 * time.Second,  // 重试退避基准（第 n 次等待 base*3^(n-1)，上限 2 分钟）
+    RetryIdleWaitTimeout: 30 * time.Second, // 重试前 abort 后等待会话 idle 的上限
+    CronNotifications: CronNotificationConfig{
+        Enabled:     true,
+        Start:       "22:00",
+        End:         "08:00",
+        Timezone:    "Asia/Shanghai",
+        StoragePath: "<OPENCODE_DIRECTORY>/cron/cron_notifications.json",
+    },
 }
 ```
+
+### 定时任务通知免打扰
+
+免打扰只延迟**定时任务的终态结果通知**，不改变任务启动、执行、重试和运行状态更新。
+跨午夜窗口（例如 `22:00` 到次日 `08:00`）会在配置时区下计算。
+
+- 结果入队后持久化到 `cron_notifications.json`，网关重启后继续等待或补发。
+- 窗口结束前不会尝试投递；发送失败后的重试也会避开免打扰窗口。
+- 定时任务会话在窗口内产生的实时 SSE 文本不会发到 adapter，只保留终态结果。
+- 同一 `adapter + channel + userID` 到点的多条结果会合并为一条通知。
+- 关闭 `CRON_NOTIFY_QUIET_HOURS_ENABLED` 后，新结果恢复即时发送；已暂存结果仍按原时间发送。
+- 对应环境变量为 `CRON_NOTIFY_QUIET_HOURS_ENABLED`、`CRON_NOTIFY_QUIET_HOURS_START`、
+  `CRON_NOTIFY_QUIET_HOURS_END` 和 `CRON_NOTIFY_TIMEZONE`。
+- 配置在网关启动时读取，修改后需要重启进程生效。
+
+### 定时任务的超时与重试
+
+- `Task.Timeout` 覆盖 `TaskTimeout`。cron 任务由 `CronScheduler.cronRunTimeout` 自动推导：
+  取调度周期的一半，夹在 `[2 分钟, TaskTimeout]` 之间；`ScheduledTask.Timeout` 可显式覆盖。
+- cron 任务的 `Timeout` 是**整轮执行预算**（含所有重试）。预算耗尽后不再重试，
+  直接进入终态失败，避免"周期 5 分钟 × 超时 20 分钟"导致每轮 tick 都撞上上一轮。
+  因此只有**快速失败**（如会话 busy、连接被拒）才会在同一轮内重试；一旦某次尝试
+  跑满预算，就交给下一个 tick。
+- 重试前会 abort 服务端会话、清理该会话的待回答 prompt，并等待会话回到 idle，
+  然后按指数退避重试。否则客户端超时后服务端仍在运行，重试会全部撞上 busy。
+- cron 请求在 `opencode.Client` 内层禁用重试（`sendPromptOnce`），重试只由调度器负责。
+- 同一 scheduled task 连续失败只推送一次通知（`Task.ShouldNotify` 钩子），
+  恢复成功后再次失败会重新通知。
 
 ## 集成示例
 
@@ -275,10 +319,11 @@ TaskSchedulerConfig{
 2. **并发控制**：根据服务器资源调整MaxConcurrentTasks
 3. **误触发防护**：自然语言解析已加入调度关键词与时间关键词双重门控，避免普通聊天误判为定时任务
 4. **WeCom回推策略**：主动消息优先走群聊 `appchat/send`，失败后回退到用户消息 `message/send`
-3. **重试机制**：失败任务会自动重试最多3次
-4. **历史清理**：24小时前的任务历史会自动清理
-5. **Cron精度**：支持秒级精度的cron表达式
-6. **Adapter注册**：使用前需要注册adapter，才能接收结果回调
+5. **重试机制**：失败任务会自动重试最多3次，重试前 abort 会话并按指数退避（5s/15s/45s，上限 2 分钟）
+6. **历史清理**：24小时前的任务历史会自动清理
+7. **Cron精度**：支持秒级精度的cron表达式
+8. **Adapter注册**：使用前需要注册adapter，才能接收结果回调
+9. **失败通知**：同一定时任务连续失败只推送一次，恢复成功后重新计数
 
 ## 监控和调试
 
