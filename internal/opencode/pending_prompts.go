@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strings"
 
 	"github.com/sst/opencode-sdk-go/option"
@@ -46,6 +47,30 @@ func (c *Client) RefreshPendingPrompts(ctx context.Context, sessionIDs []string)
 	}
 	c.pendingQuestionsRevision++
 	return selected, nil
+}
+
+// RejectQuestion dismisses a pending OpenCode question without aborting the run.
+func (c *Client) RejectQuestion(ctx context.Context, id string) error {
+	q, ok := c.GetPendingQuestion(id)
+	if !ok || q.IsPermission || !strings.HasPrefix(id, "que_") {
+		return fmt.Errorf("opencode: no rejectable question %q", id)
+	}
+	directory := q.Directory
+	if directory == "" {
+		directory = c.directory
+	}
+	var opts []option.RequestOption
+	if directory != "" && directory != "." {
+		opts = append(opts, option.WithQuery("directory", directory))
+	}
+	var accepted bool
+	if err := c.sdk.Execute(ctx, http.MethodPost, "question/"+url.PathEscape(id)+"/reject", nil, &accepted, opts...); err != nil {
+		return fmt.Errorf("opencode: reject question: %w", err)
+	}
+	if !accepted {
+		return fmt.Errorf("opencode: question rejection was not accepted")
+	}
+	return nil
 }
 
 func (c *Client) listPendingPrompts(ctx context.Context) ([]*Question, error) {

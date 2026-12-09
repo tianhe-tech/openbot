@@ -12,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/user/opencode-gateway/internal/opencode"
 )
@@ -24,11 +25,14 @@ type cronTestServer struct {
 	prompts  atomic.Int32
 	status   atomic.Value
 	onPrompt func(string)
+	// blockPrompts 让 /message 一直挂到测试释放，用于验证整轮执行预算。
+	blockPrompts atomic.Bool
+	release      chan struct{}
 }
 
 func newCronTestScheduler(t *testing.T) (*CronScheduler, *TaskScheduler, *cronTestServer) {
 	t.Helper()
-	fake := &cronTestServer{sessions: make(map[string]string)}
+	fake := &cronTestServer{sessions: make(map[string]string), release: make(chan struct{})}
 	fake.status.Store(`{}`)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -61,6 +65,13 @@ func newCronTestScheduler(t *testing.T) (*CronScheduler, *TaskScheduler, *cronTe
 			if fake.onPrompt != nil {
 				fake.onPrompt(id)
 			}
+			if fake.blockPrompts.Load() {
+				select {
+				case <-r.Context().Done():
+				case <-fake.release:
+				}
+				return
+			}
 			_, _ = w.Write([]byte(`{"info":{"id":"msg_done","role":"assistant"},"parts":[{"type":"text","text":"done"}]}`))
 		case strings.HasSuffix(r.URL.Path, "/message"):
 			_, _ = w.Write([]byte(`[]`))
@@ -82,7 +93,11 @@ func newCronTestScheduler(t *testing.T) (*CronScheduler, *TaskScheduler, *cronTe
 	t.Cleanup(server.Close)
 	fake.url = server.URL
 	client := opencode.NewClient(server.URL, "")
-	worker := NewTaskScheduler(client, DefaultTaskSchedulerConfig())
+	cfg := DefaultTaskSchedulerConfig()
+	cfg.CronBusyWaitTimeout = 200 * time.Millisecond
+	cfg.RetryBackoffBase = time.Millisecond
+	cfg.RetryIdleWaitTimeout = 200 * time.Millisecond
+	worker := NewTaskScheduler(client, cfg)
 	cs := NewCronScheduler(worker)
 	cs.SetStoragePath(filepath.Join(t.TempDir(), "tasks.json"))
 	client.SetCronSessionChecker(worker.IsCronSession)
@@ -334,7 +349,9 @@ func (s *cronRecordingSender) SendMessage(_ context.Context, _, _ string, conten
 }
 
 func TestSchedulerExhaustedRetryNotifiesFailureOnce(t *testing.T) {
-	worker := NewTaskScheduler(nil, DefaultTaskSchedulerConfig())
+	cfg := DefaultTaskSchedulerConfig()
+	cfg.RetryBackoffBase = time.Millisecond
+	worker := NewTaskScheduler(nil, cfg)
 	sender := &cronRecordingSender{}
 	worker.RegisterAdapter("wechat", sender)
 	task := &Task{
@@ -353,6 +370,67 @@ func TestSchedulerExhaustedRetryNotifiesFailureOnce(t *testing.T) {
 	if callbacks != 1 || task.RetryCount != 2 || len(sender.messages) != 1 ||
 		!strings.Contains(sender.messages[0], "定时任务执行失败") || strings.Contains(sender.messages[0], "stale successful answer") {
 		t.Fatalf("retry terminal notification was missing, duplicated or success-shaped: callbacks=%d messages=%v", callbacks, sender.messages)
+	}
+}
+
+func TestCronRepeatedFailureNotifiesOnce(t *testing.T) {
+	cs, worker, _ := newCronTestScheduler(t)
+	addCronTestTask(t, cs, "task-one")
+	sender := &cronRecordingSender{}
+	worker.RegisterAdapter("wechat", sender)
+
+	notify := func(run int) {
+		task := &Task{
+			ID: fmt.Sprintf("task-one-run-%d", run), Type: TaskTypeCron, AdapterType: "wechat",
+			UserID: "alice", Channel: "chat", Status: TaskStatusFailed, Error: "boom",
+			ShouldNotify: func(status TaskStatus) bool { return cs.shouldNotifyResult("task-one", status) },
+		}
+		worker.finishTask(task)
+	}
+	notify(1)
+	notify(2)
+	notify(3)
+	if len(sender.messages) != 1 {
+		t.Fatalf("repeated failures should notify once, got %d messages: %v", len(sender.messages), sender.messages)
+	}
+
+	// 恢复成功后再次失败应重新通知。
+	cs.shouldNotifyResult("task-one", TaskStatusCompleted)
+	notify(4)
+	if len(sender.messages) != 2 {
+		t.Fatalf("failure after recovery should notify again, got %d messages", len(sender.messages))
+	}
+}
+
+func TestCronRunBudgetCapsTotalRetryTime(t *testing.T) {
+	_, worker, fake := newCronTestScheduler(t)
+	fake.blockPrompts.Store(true)
+	defer close(fake.release)
+	sender := &cronRecordingSender{}
+	worker.RegisterAdapter("wechat", sender)
+
+	task := &Task{
+		ID: "budget-run-1", Type: TaskTypeCron, AdapterType: "wechat", UserID: "alice",
+		Channel: "chat", ThreadID: opencode.CronThreadPrefix + "budget", Content: "check",
+		MaxRetries: 5, Timeout: 300 * time.Millisecond,
+		OnSessionResolved: func(context.Context, string) error { return nil },
+	}
+	start := time.Now()
+	worker.executeTask(0, task)
+	elapsed := time.Since(start)
+
+	if task.Status != TaskStatusFailed {
+		t.Fatalf("expected failed status, got %s", task.Status)
+	}
+	// 没有整轮预算时，6 次尝试各拿 300ms 再加退避，会远超 1s。
+	if elapsed > 2*time.Second {
+		t.Fatalf("cron run budget was not enforced: elapsed=%v retries=%d", elapsed, task.RetryCount)
+	}
+	if task.RetryCount >= task.MaxRetries {
+		t.Fatalf("retries should stop once the run budget is exhausted, got %d/%d", task.RetryCount, task.MaxRetries)
+	}
+	if len(sender.messages) != 1 {
+		t.Fatalf("expected exactly one failure notification, got %d", len(sender.messages))
 	}
 }
 

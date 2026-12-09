@@ -59,6 +59,7 @@ type Config struct {
 	ModelSelfSelect bool
 	// MaxPerDay caps total candidates created in any rolling 24h window. 0 = disabled.
 	MaxPerDay int
+	MaxDraftAttemptsPerDay int
 	// OnHandoff enables mining from stuck-session handoffs.
 	OnHandoff bool
 	// OnLongSession enables mining from long successful sessions.
@@ -103,6 +104,7 @@ func DefaultConfig() Config {
 		Epsilon:             0.15,
 		ModelSelfSelect:     true,
 		MaxPerDay:           5,
+		MaxDraftAttemptsPerDay: 10,
 		OnHandoff:           true,
 		OnLongSession:       true,
 		LongSessionMinTurns: 0, // disabled in favour of MinToolCalls
@@ -169,9 +171,8 @@ type Service struct {
 	queue    *asyncwork.Queue
 	drafter  Drafter
 	notifier Notifier
-	// dedup: best-effort per-thread recent-fire cache to avoid mining the same
-	// thread repeatedly on successive long-session ticks.
-	recent sync.Map // map[threadID]time.Time
+	// Reservations are shared by both triggers for the lifetime of the process.
+	minedSessions sync.Map // map[sessionID]struct{}
 
 	// modelFails tracks consecutive draft failures per model so a persistently
 	// broken model can be temporarily demoted out of rotation. Guarded by mu.
@@ -179,6 +180,7 @@ type Service struct {
 	modelFails     map[string]int       // modelID → consecutive failures
 	demotedAt      map[string]time.Time // modelID → when it was demoted
 	failureNotices map[[2]string][]time.Time
+	draftAttempts []time.Time
 }
 
 // NewService wires dependencies. queue and drafter MUST be non-nil when cfg.Enabled is true.
@@ -268,18 +270,6 @@ func (s *Service) OnSkillCandidate(event opencode.SkillCandidateEvent) {
 	default:
 		return
 	}
-	// Dedup: same thread, same tool-call decile (every 10 completions creates a
-	// new segment) within 30 min → skip. This avoids re-mining the same task on
-	// each tick while still allowing re-trigger when the session moves into a
-	// meaningfully different phase (10+ more tool calls completed).
-	dedupKey := fmt.Sprintf("%s:%s:%s:%d", event.Adapter, event.UserID, event.ThreadID, event.ToolCallCount/10)
-	if prev, ok := s.recent.Load(dedupKey); ok {
-		if t, ok2 := prev.(time.Time); ok2 && time.Since(t) < 30*time.Minute {
-			return
-		}
-	}
-	s.recent.Store(dedupKey, time.Now())
-
 	// Daily cap: check cheaply before we enqueue.
 	if s.cfg.MaxPerDay > 0 && s.store != nil {
 		n, err := s.store.CountSkillCandidatesSince(time.Now().Add(-24 * time.Hour))
@@ -291,6 +281,13 @@ func (s *Service) OnSkillCandidate(event opencode.SkillCandidateEvent) {
 		}
 	}
 
+	if event.SessionID == "" {
+		return
+	}
+	if _, reserved := s.minedSessions.LoadOrStore(event.SessionID, struct{}{}); reserved {
+		return
+	}
+
 	ev := event // capture
 	if !s.queue.Enqueue(asyncwork.JobFunc{
 		Label: fmt.Sprintf("skillgen:%s:%s", ev.Trigger, ev.ThreadID),
@@ -299,7 +296,7 @@ func (s *Service) OnSkillCandidate(event opencode.SkillCandidateEvent) {
 		},
 		Dur: s.jobBudget(),
 	}) {
-		s.recent.Delete(dedupKey)
+		s.minedSessions.Delete(event.SessionID)
 		log.Printf("skillgen: enqueue failed adapter=%s user=%s thread=%s", ev.Adapter, ev.UserID, ev.ThreadID)
 		go func() {
 			if err := s.notifyFailure(ev, "queue"); err != nil {
@@ -307,6 +304,28 @@ func (s *Service) OnSkillCandidate(event opencode.SkillCandidateEvent) {
 			}
 		}()
 	}
+}
+
+func (s *Service) reserveDraftAttempt(now time.Time) bool {
+	limit := s.cfg.MaxDraftAttemptsPerDay
+	if limit <= 0 {
+		return true
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cutoff := now.Add(-24 * time.Hour)
+	kept := s.draftAttempts[:0]
+	for _, at := range s.draftAttempts {
+		if at.After(cutoff) {
+			kept = append(kept, at)
+		}
+	}
+	s.draftAttempts = kept
+	if len(kept) >= limit {
+		return false
+	}
+	s.draftAttempts = append(kept, now)
+	return true
 }
 
 // run is the full mining pipeline: fetch turns → draft → persist → install → notify.
@@ -349,9 +368,6 @@ func (s *Service) run(ctx context.Context, ev opencode.SkillCandidateEvent) (run
 	// 2. Pick model.
 	model := s.pickModel()
 	log.Printf("skillgen: STEP2 picked model=%q (selfSelect=%t draftModel=%s alternates=%v)", model, s.cfg.ModelSelfSelect, s.cfg.DraftModel, s.cfg.AlternateModels)
-	if s.store != nil && model != "" {
-		_ = s.store.RecordModelAttempt(model)
-	}
 
 	// Build the fallback chain: start with the picked model, then all other
 	// models from the pool that haven't been tried yet.
@@ -393,6 +409,13 @@ func (s *Service) run(ctx context.Context, ev opencode.SkillCandidateEvent) (run
 			continue
 		}
 		triedModels[tryModel] = true
+		if !s.reserveDraftAttempt(time.Now()) {
+			log.Printf("skillgen: draft attempt cap reached (%d), session=%s", s.cfg.MaxDraftAttemptsPerDay, ev.SessionID)
+			return nil
+		}
+		if s.store != nil && tryModel != "" {
+			_ = s.store.RecordModelAttempt(tryModel)
+		}
 		// context.WithTimeout clamps the child deadline to the parent's, so a
 		// multi-model chain can never outlive the job budget. jobBudget() sizes
 		// the parent so every model in the chain still gets a full attempt.

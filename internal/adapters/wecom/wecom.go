@@ -290,12 +290,30 @@ func (h *Handler) dispatch(ctx context.Context, env callbackEnvelope, msg wecomI
 	// normal message  streaming session
 	sessionID, _ := h.adapter.GetSessionForUser(userID)
 
-	// Collect streamed chunks and return the combined reply.
 	var mu sync.Mutex
-	var chunks []string
-	var thinking strings.Builder
-	var meta []string
+	var result strings.Builder
+	delivered := false
+	deliverResult := func(text string) error {
+		if delivered || strings.TrimSpace(text) == "" {
+			return nil
+		}
+		sendCtx, cancelSend := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancelSend()
+		if err := h.SendMessage(sendCtx, "wecom", userID, text); err != nil {
+			return err
+		}
+		delivered = true
+		return nil
+	}
 	sessionMapped := false
+	sendNow := func(text string) error {
+		if strings.TrimSpace(text) == "" {
+			return nil
+		}
+		sendCtx, cancelSend := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancelSend()
+		return h.SendMessage(sendCtx, "wecom", userID, text)
+	}
 
 	sendCtx, cancel := context.WithTimeout(context.Background(), 20*time.Minute)
 	defer cancel()
@@ -336,6 +354,7 @@ func (h *Handler) dispatch(ctx context.Context, env callbackEnvelope, msg wecomI
 		SessionID:       sessionID,
 		Content:         sendContent,
 		Streaming:       true,
+		ResultOnly:      true,
 		Attachments:     msg.Attachments,
 		Metadata:        metadata,
 	}, func(chunk string) error {
@@ -366,61 +385,21 @@ func (h *Handler) dispatch(ctx context.Context, env callbackEnvelope, msg wecomI
 			sessionMapped = true
 			return nil
 		}
-		if chunk == opencode.FlushSignal {
-			return nil
+		if text, ok := strings.CutPrefix(chunk, opencode.QuestionSignalPrefix); ok {
+			return sendNow(text)
 		}
-		if strings.HasPrefix(chunk, opencode.ThinkingSignalPrefix) {
-			delta := strings.TrimPrefix(chunk, opencode.ThinkingSignalPrefix)
-			if strings.TrimSpace(delta) == "" {
-				return nil
-			}
-			mu.Lock()
-			thinking.WriteString(delta)
-			mu.Unlock()
-			return nil
-		}
-		if strings.HasPrefix(chunk, opencode.ToolSignalPrefix) {
-			msg := strings.TrimSpace(strings.TrimPrefix(chunk, opencode.ToolSignalPrefix))
-			if msg != "" {
-				mu.Lock()
-				meta = append(meta, msg)
-				mu.Unlock()
-			}
-			return nil
-		}
-		if strings.HasPrefix(chunk, opencode.StepSignalPrefix) {
-			msg := strings.TrimSpace(strings.TrimPrefix(chunk, opencode.StepSignalPrefix))
-			if msg != "" {
-				mu.Lock()
-				meta = append(meta, msg)
-				mu.Unlock()
-			}
-			return nil
-		}
-		if strings.HasPrefix(chunk, opencode.TodoSignalPrefix) {
-			msg := strings.TrimSpace(strings.TrimPrefix(chunk, opencode.TodoSignalPrefix))
-			if msg != "" {
-				mu.Lock()
-				meta = append(meta, msg)
-				mu.Unlock()
-			}
-			return nil
-		}
-		if strings.HasPrefix(chunk, opencode.QuestionSignalPrefix) || strings.HasPrefix(chunk, opencode.WaitHintSignalPrefix) {
-			msg := strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(chunk, opencode.QuestionSignalPrefix), opencode.WaitHintSignalPrefix))
-			if msg != "" {
-				mu.Lock()
-				meta = append(meta, msg)
-				mu.Unlock()
-			}
-			return nil
-		}
-		if chunk == "" {
-			return nil
+		// Todo progress is the user's task checklist, not intermediate
+		// reasoning: send it immediately instead of folding it into the final
+		// answer, so the user sees progress while the task runs.
+		if text, ok := strings.CutPrefix(chunk, opencode.TodoSignalPrefix); ok {
+			return sendNow(text)
 		}
 		mu.Lock()
-		chunks = append(chunks, chunk)
-		mu.Unlock()
+		defer mu.Unlock()
+		if chunk == opencode.FlushSignal {
+			return deliverResult(result.String())
+		}
+		result.WriteString(chunk)
 		return nil
 	})
 	if err != nil {
@@ -442,34 +421,14 @@ func (h *Handler) dispatch(ctx context.Context, env callbackEnvelope, msg wecomI
 	}
 
 	mu.Lock()
-	reply := strings.Join(chunks, "")
-	thinkingText := strings.TrimSpace(thinking.String())
-	metaText := strings.TrimSpace(strings.Join(meta, "\n"))
-	mu.Unlock()
-
-	if reply != "" {
-		if thinkingText != "" {
-			reply = "思考过程:\n" + thinkingText + "\n\n" + reply
-		}
-		if metaText != "" {
-			reply = reply + "\n\n中间过程:\n" + metaText
-		}
-	}
-
-	// Fall back to the synchronous reply field if no chunks were streamed.
+	defer mu.Unlock()
+	reply := result.String()
 	if reply == "" {
 		reply = response.Reply
 	}
-	if reply == "" && thinkingText != "" {
-		reply = "思考过程:\n" + thinkingText
+	if err := deliverResult(reply); err != nil {
+		return "", err
 	}
-	if reply == "" && metaText != "" {
-		reply = "中间过程:\n" + metaText
-	}
-	if reply == "" {
-		reply = " 处理完成"
-	}
-	_ = h.SendMessage(ctx, "wecom", userID, reply)
 	return reply, nil
 }
 
@@ -1642,7 +1601,14 @@ func (h *Handler) executeTokenOverflowDecision(ctx context.Context, userID, deci
 	}
 
 	// 使用流式模式重试，避免长时间阻塞无反馈
+	var retryMu sync.Mutex
 	var retryReply strings.Builder
+	delivered := false
+	sendRetryText := func(text string) error {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		return h.SendMessage(ctx, "wecom", state.UserID, text)
+	}
 	retryCallback := func(chunk string) error {
 		trimmed := strings.TrimSpace(chunk)
 		if trimmed == "" {
@@ -1652,18 +1618,23 @@ func (h *Handler) executeTokenOverflowDecision(ctx context.Context, userID, deci
 			h.adapter.MapUserToSession(state.UserID, trimmed)
 			return nil
 		}
-		if strings.HasPrefix(chunk, opencode.ThinkingSignalPrefix) {
-			return nil
+		if text, ok := strings.CutPrefix(chunk, opencode.QuestionSignalPrefix); ok {
+			return sendRetryText(text)
 		}
+		if text, ok := strings.CutPrefix(chunk, opencode.TodoSignalPrefix); ok {
+			return sendRetryText(text)
+		}
+		retryMu.Lock()
+		defer retryMu.Unlock()
 		if chunk == opencode.FlushSignal {
-			return nil
-		}
-		// Strip signal prefixes so they don't leak into the reply
-		for _, p := range []string{opencode.ToolSignalPrefix, opencode.StepSignalPrefix, opencode.TodoSignalPrefix, opencode.QuestionSignalPrefix, opencode.WaitHintSignalPrefix} {
-			if strings.HasPrefix(chunk, p) {
-				chunk = strings.TrimPrefix(chunk, p)
-				break
+			if !delivered && strings.TrimSpace(retryReply.String()) != "" {
+				if err := sendRetryText(retryReply.String()); err != nil {
+					log.Printf("wecom: retry final send failed: %v", err)
+					return err
+				}
+				delivered = true
 			}
+			return nil
 		}
 		retryReply.WriteString(chunk)
 		return nil
@@ -1678,6 +1649,7 @@ func (h *Handler) executeTokenOverflowDecision(ctx context.Context, userID, deci
 		SessionID:       state.SessionID,
 		Content:         state.Content,
 		Streaming:       true,
+		ResultOnly:      true,
 		Attachments:     append([]opencode.Attachment(nil), state.Attachments...),
 		Metadata:        cloneStringMap(state.Metadata),
 	}, retryCallback)
@@ -1691,12 +1663,14 @@ func (h *Handler) executeTokenOverflowDecision(ctx context.Context, userID, deci
 	}
 
 	h.clearTokenOverflowPending(userID)
+	retryMu.Lock()
+	defer retryMu.Unlock()
+	if delivered || response.Deferred {
+		return "", nil
+	}
 	finalReply := strings.TrimSpace(retryReply.String())
 	if finalReply == "" {
 		finalReply = strings.TrimSpace(response.Reply)
-	}
-	if finalReply == "" {
-		finalReply = "✅ 已完成重试，本次没有可直接返回的文本内容。"
 	}
 	return finalReply, nil
 }

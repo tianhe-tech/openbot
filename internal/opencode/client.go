@@ -231,6 +231,7 @@ type MessagePayload struct {
 	Agent                   string            `json:"agent,omitempty"`     // 可选：指定使用的agent/skill名称
 	Streaming               bool              `json:"streaming,omitempty"` // 是否使用流式返回
 	ForegroundOnly          bool              `json:"-"`
+	ResultOnly              bool              `json:"-"`
 	Attachments             []Attachment      `json:"attachments,omitempty"`
 	Metadata                map[string]string `json:"metadata,omitempty"`
 	Model                   string            `json:"model,omitempty"` // 可选：指定模型 (格式 provider/model，如 tianhe-ai/GLM-5.2)，留空则由 selectModelOverride 决定
@@ -1165,6 +1166,11 @@ func (c *Client) SendMessage(ctx context.Context, payload MessagePayload) (Respo
 				sessionID[:min(8, len(sessionID))], modelOverride.ProviderID.Value, modelOverride.ModelID.Value)
 		}
 		c.runningSessions.Store(sessionID, true)
+		if payload.ResultOnly {
+			if value, ok := c.activeHandlers.Load(sessionID); ok {
+				value.(*StreamingSessionHandler).ResetForNewPrompt()
+			}
+		}
 		if err := c.sendPromptAsync(ctx, sessionID, parts, modelOverride, sourceMessageID...); err != nil {
 			c.runningSessions.Delete(sessionID)
 			c.failRequest(requestHash)
@@ -1193,7 +1199,15 @@ func (c *Client) SendMessage(ctx context.Context, payload MessagePayload) (Respo
 	// 标记session为运行状态
 	c.runningSessions.Store(sessionID, true)
 
-	result, err := c.sendPromptWithRetry(ctx, sessionID, parts, modelOverride, sourceMessageID...)
+	// cron 任务由调度器统一重试（带退避 + 重试前 abort 会话），这里禁用内层
+	// 重试，避免两层重试叠加把同一会话连续占用数十分钟。
+	var result *opencode.SessionPromptResponse
+	var err error
+	if isCronPayload(payload) {
+		result, err = c.sendPromptOnce(ctx, sessionID, parts, modelOverride, sourceMessageID...)
+	} else {
+		result, err = c.sendPromptWithRetry(ctx, sessionID, parts, modelOverride, sourceMessageID...)
+	}
 
 	// 清除运行状态
 	c.runningSessions.Delete(sessionID)
@@ -1548,7 +1562,24 @@ func (c *Client) analyzeStuckChildSession(ctx context.Context, childID string) s
 	}
 }
 
-// ListAgents retrieves all available agents/skills.
+type SkillInfo struct {
+	Name        string `json:"name"`
+	Description string `json:"description"`
+	Location    string `json:"location"`
+}
+
+// ListSkills returns the skills visible to the OpenCode server in this directory.
+func (c *Client) ListSkills(ctx context.Context) ([]SkillInfo, error) {
+	var skills []SkillInfo
+	err := c.sdk.Execute(ctx, http.MethodGet, "skill", nil, &skills, option.WithQuery("directory", c.directory))
+	if err != nil {
+		return nil, fmt.Errorf("opencode: list skills: %w", err)
+	}
+	sort.SliceStable(skills, func(i, j int) bool { return skills[i].Name < skills[j].Name })
+	return skills, nil
+}
+
+// ListAgents retrieves all available agents.
 func (c *Client) ListAgents(ctx context.Context) ([]opencode.Agent, error) {
 	result, err := c.sdk.Agent.List(ctx, opencode.AgentListParams{
 		Directory: opencode.F(c.directory),
@@ -2432,10 +2463,13 @@ func (c *Client) ResolveUserSession(ctx context.Context, channel, userID, select
 // AbortSession aborts a running session.
 // 根据OpenCode文档，POST /session/:id/abort 可以中止正在运行的session
 func (c *Client) AbortSession(ctx context.Context, sessionID string) error {
-	log.Printf("opencode: aborting session %s", sessionID[:8])
-	_, err := c.sdk.Session.Abort(ctx, sessionID, opencode.SessionAbortParams{})
+	log.Printf("opencode: aborting session %s", sessionID[:min(8, len(sessionID))])
+	stopped, err := c.sdk.Session.Abort(ctx, sessionID, opencode.SessionAbortParams{Directory: opencode.F(c.directory)})
 	if err != nil {
 		return fmt.Errorf("opencode: abort session: %w", err)
+	}
+	if stopped == nil || !*stopped {
+		return fmt.Errorf("opencode: server did not accept session abort")
 	}
 	c.runningSessions.Delete(sessionID)
 	return nil
@@ -2853,6 +2887,9 @@ func (c *Client) eventListenerLoop(ctx context.Context) {
 						log.Printf("opencode: session handler error for %s: %v", sessionID[:8], err)
 					}
 				} else {
+					if isPendingPromptTerminalEvent(eventType) {
+						c.cleanupPendingPromptEvent(&event, sessionID)
+					}
 					if event.Type == "session.error" {
 						detail := (&StreamingSessionHandler{}).extractSessionError(&event)
 						log.Printf("opencode: no session handler found session=%s event=session.error detail=%.300s", sessionID, detail)
@@ -5270,6 +5307,15 @@ func (c *Client) SendMessageStreamingWithEvents(ctx context.Context, payload Mes
 		}
 		callback = func(string) error { return nil }
 	}
+	if payload.ResultOnly {
+		deliver := callback
+		callback = func(chunk string) error {
+			if resultOnlySuppressed(chunk) {
+				return nil
+			}
+			return deliver(chunk)
+		}
+	}
 
 	// Handoff 注入必须在 session 解析之前执行：若存在未消费的 handoff，
 	// 需要强制当前 thread 重建 session，并把摘要+上次未回复的消息拼到首条 prompt。
@@ -5429,6 +5475,11 @@ func (c *Client) SendMessageStreamingWithEvents(ctx context.Context, payload Mes
 	for {
 		select {
 		case <-ctx.Done():
+			if payload.ResultOnly {
+				// The SSE handler still owns delivery. An unfinished assistant
+				// message may turn out to be a preamble to a tool call.
+				return Response{SessionID: sessionID, Trace: sessionID, Deferred: true}, nil
+			}
 			log.Printf("opencode: ⚠️ context deadline for session %s, flushing accumulated content (no abort)", sessionID[:8])
 
 			// ★ 不 abort session、也不注销 handler：opencode 服务端会继续在后台
@@ -5516,7 +5567,9 @@ func (c *Client) SendMessageStreamingWithEvents(ctx context.Context, payload Mes
 				// IsCompleted()=true 并返回，丢弃所有真实响应事件——包括
 				// permission.asked，导致 opencode 服务端 session 死锁在
 				// 等待权限回答的状态。
-				handler.ResetForNewPrompt()
+				if !payload.ResultOnly {
+					handler.ResetForNewPrompt()
+				}
 
 				// 防御性重注册：server 自动压缩（compaction）产生的 session.idle
 				// 可能在真实 prompt 发出前到达，触发 fireOnComplete → 注销 handler。
@@ -6344,7 +6397,7 @@ func (c *Client) finalizeAsyncStreamingResponse(payload MessagePayload, sessionI
 	fallbackCtx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
 
-	reply, messageID, fresh, err := c.fetchFreshAssistantReply(fallbackCtx, sessionID)
+	reply, messageID, fresh, err := c.fetchFreshAssistantReplyMode(fallbackCtx, sessionID, payload.ResultOnly)
 	if err == nil && fresh && strings.TrimSpace(reply) != "" {
 		if callback != nil {
 			if cbErr := callback(reply); cbErr != nil {
@@ -6446,6 +6499,10 @@ func (c *Client) finalizeAsyncStreamingResponse(payload MessagePayload, sessionI
 // the "asking anything returns the same old answer" bug observed against the
 // upstream opencode server bug sst/opencode#21173).
 func (c *Client) fetchFreshAssistantReply(ctx context.Context, sessionID string) (string, string, bool, error) {
+	return c.fetchFreshAssistantReplyMode(ctx, sessionID, false)
+}
+
+func (c *Client) fetchFreshAssistantReplyMode(ctx context.Context, sessionID string, resultOnly bool) (string, string, bool, error) {
 	var lastErr error
 
 	for attempt := 0; attempt < 3; attempt++ {
@@ -6466,7 +6523,30 @@ func (c *Client) fetchFreshAssistantReply(ctx context.Context, sessionID string)
 				if msg.Info.Role != opencode.MessageRoleAssistant {
 					continue
 				}
-				text := extractTextFromSessionParts(msg.Parts)
+				text := ""
+				hasTool := false
+				if resultOnly {
+					var parts []string
+					for _, part := range msg.Parts {
+						switch string(part.Type) {
+						case "tool":
+							hasTool = true
+						case "step-finish":
+							hasTool = hasTool || part.Reason == "tool-calls"
+						case "text":
+							parts = append(parts, part.Text)
+						}
+					}
+					if hasTool {
+						return "", "", false, nil
+					}
+					text = strings.Join(parts, "\n\n")
+					if strings.TrimSpace(text) == "" {
+						return "", "", false, nil
+					}
+				} else {
+					text = extractTextFromSessionParts(msg.Parts)
+				}
 				if strings.TrimSpace(text) == "" {
 					continue
 				}
@@ -7036,6 +7116,21 @@ func (c *Client) calculateBackoff(attempt int) time.Duration {
 	return delay + jitter
 }
 
+// sendPromptOnce 发送一次 prompt，不做内层重试，且超时由调用方 ctx 决定。
+// cron 任务由调度器统一重试；内层再重试会让同一会话被连续占用，且每次尝试
+// 都独占 c.timeout（默认 20 分钟），叠加后远超任务超时，导致后续 tick 全部
+// 撞上 busy。
+func (c *Client) sendPromptOnce(ctx context.Context, sessionID string, parts []opencode.SessionPromptParamsPartUnion, modelOverride *opencode.SessionPromptParamsModel, sourceMessageID ...string) (*opencode.SessionPromptResponse, error) {
+	params := opencode.SessionPromptParams{Parts: opencode.F(parts)}
+	if len(sourceMessageID) > 0 {
+		params.MessageID = opencode.F(sourceMessageID[0])
+	}
+	if modelOverride != nil {
+		params.Model = opencode.F(*modelOverride)
+	}
+	return c.sdk.Session.Prompt(ctx, sessionID, params, option.WithMaxRetries(0))
+}
+
 // sendPromptWithRetry 带重试的发送消息
 func (c *Client) sendPromptWithRetry(ctx context.Context, sessionID string, parts []opencode.SessionPromptParamsPartUnion, modelOverride *opencode.SessionPromptParamsModel, sourceMessageID ...string) (*opencode.SessionPromptResponse, error) {
 	if len(sourceMessageID) > 0 {
@@ -7421,6 +7516,32 @@ func (c *Client) CountPendingPrompts(sessionID string) int {
 		return true
 	})
 	return count
+}
+
+// ClearPendingQuestionsForSession 删除某个 session 的所有待回答 prompt。
+// 会话被 abort 后服务端不会再回复这些 prompt；客户端若继续保留，后续的
+// pending-question guard 会一直认为会话在等用户输入，从而跳过所有 idle 检查。
+func (c *Client) ClearPendingQuestionsForSession(sessionID string) int {
+	if sessionID == "" {
+		return 0
+	}
+	var ids []string
+	c.pendingQuestions.Range(func(key, value interface{}) bool {
+		if q, ok := value.(*Question); ok && q.SessionID == sessionID {
+			ids = append(ids, q.ID)
+		}
+		return true
+	})
+	if len(ids) == 0 {
+		return 0
+	}
+	c.pendingQuestionsMu.Lock()
+	for _, id := range ids {
+		c.pendingQuestions.Delete(id)
+	}
+	c.pendingQuestionsRevision++
+	c.pendingQuestionsMu.Unlock()
+	return len(ids)
 }
 
 // DeletePendingQuestion removes a pending question

@@ -157,21 +157,21 @@ func (s *NLScheduleService) executeIntent(ctx context.Context, req NLScheduleReq
 
 	switch intent.Action {
 	case NLScheduleActionList:
-		tasks := s.cron.GetScheduledTasksByAdapter(req.AdapterType)
+		tasks := s.tasksForRequester(req)
 		if len(tasks) == 0 {
 			return "当前没有定时任务。", nil
 		}
 		return fmt.Sprintf("当前共有 %d 个定时任务。", len(tasks)), nil
 
 	case NLScheduleActionInfo:
-		task, err := s.findTask(req.AdapterType, intent.Selector)
+		task, err := s.findTask(req, intent.Selector)
 		if err != nil {
 			return "", err
 		}
 		return fmt.Sprintf("任务详情：ID=%s 名称=%s Cron=%s 启用=%t", task.ID, task.Name, task.CronExpr, task.Enabled), nil
 
 	case NLScheduleActionEnable:
-		task, err := s.findTask(req.AdapterType, intent.Selector)
+		task, err := s.findTask(req, intent.Selector)
 		if err != nil {
 			return "", err
 		}
@@ -181,7 +181,7 @@ func (s *NLScheduleService) executeIntent(ctx context.Context, req NLScheduleReq
 		return fmt.Sprintf("已启用任务：%s", task.ID), nil
 
 	case NLScheduleActionDisable:
-		task, err := s.findTask(req.AdapterType, intent.Selector)
+		task, err := s.findTask(req, intent.Selector)
 		if err != nil {
 			return "", err
 		}
@@ -191,7 +191,7 @@ func (s *NLScheduleService) executeIntent(ctx context.Context, req NLScheduleReq
 		return fmt.Sprintf("已禁用任务：%s", task.ID), nil
 
 	case NLScheduleActionDelete:
-		task, err := s.findTask(req.AdapterType, intent.Selector)
+		task, err := s.findTask(req, intent.Selector)
 		if err != nil {
 			return "", err
 		}
@@ -209,7 +209,7 @@ func (s *NLScheduleService) executeIntent(ctx context.Context, req NLScheduleReq
 			Name:        nonEmpty(intent.Name, "自然语言任务"),
 			Description: fmt.Sprintf("通过自然语言创建 (用户: %s)", req.UserID),
 			Type:        TaskTypeAgent,
-			CronExpr:    intent.CronExpr,
+			CronExpr:    cronWithTimezone(intent.CronExpr, nonEmpty(intent.Timezone, req.Timezone)),
 			Enabled:     true,
 			AdapterType: req.AdapterType,
 			Channel:     req.Channel,
@@ -242,6 +242,10 @@ func (s *NLScheduleService) executeIntent(ctx context.Context, req NLScheduleReq
 		runTask := NewTask(TaskTypeAgent, req.AdapterType, req.UserID, intent.Content)
 		runTask.Channel = req.Channel
 		runTask.Agent = intent.Agent
+		runTask.ThreadID = "nl-run:" + runTask.ID
+		for key, value := range req.Metadata {
+			runTask.Metadata[key] = value
+		}
 		runTask.Metadata["source"] = "natural_language_run_once"
 		if err := s.task.SubmitTask(runTask); err != nil {
 			return "", err
@@ -249,7 +253,7 @@ func (s *NLScheduleService) executeIntent(ctx context.Context, req NLScheduleReq
 		return fmt.Sprintf("已提交一次性执行任务：%s", runTask.ID), nil
 
 	case NLScheduleActionUpdate:
-		task, err := s.findTask(req.AdapterType, intent.Selector)
+		task, err := s.findTask(req, intent.Selector)
 		if err != nil {
 			return "", err
 		}
@@ -264,7 +268,19 @@ func (s *NLScheduleService) executeIntent(ctx context.Context, req NLScheduleReq
 		// the copy is what gets stored and the old struct is left untouched.
 		updated := *task
 		previousCron := updated.CronExpr
-		updated.CronExpr = intent.CronExpr
+		timezone := nonEmpty(intent.Timezone, req.Timezone)
+		if timezone == "" {
+			if first, _, ok := strings.Cut(task.CronExpr, " "); ok {
+				timezone = strings.TrimPrefix(first, "CRON_TZ=")
+				if timezone == first {
+					timezone = strings.TrimPrefix(first, "TZ=")
+					if timezone == first {
+						timezone = ""
+					}
+				}
+			}
+		}
+		updated.CronExpr = cronWithTimezone(intent.CronExpr, timezone)
 		if intent.Name != "" {
 			updated.Name = intent.Name
 		}
@@ -288,16 +304,38 @@ func (s *NLScheduleService) executeIntent(ctx context.Context, req NLScheduleReq
 	return "", fmt.Errorf("unsupported action: %s", intent.Action)
 }
 
-func (s *NLScheduleService) findTask(adapterType string, selector NLScheduleTaskSelector) (*ScheduledTask, error) {
+func cronWithTimezone(expr, timezone string) string {
+	expr, timezone = strings.TrimSpace(expr), strings.TrimSpace(timezone)
+	if timezone == "" || strings.HasPrefix(expr, "CRON_TZ=") || strings.HasPrefix(expr, "TZ=") {
+		return expr
+	}
+	return "CRON_TZ=" + timezone + " " + expr
+}
+
+func (s *NLScheduleService) tasksForRequester(req NLScheduleRequest) []*ScheduledTask {
+	var tasks []*ScheduledTask
+	for _, task := range s.cron.GetScheduledTasksByAdapter(req.AdapterType) {
+		if task.UserID == req.UserID && req.UserID != "" {
+			tasks = append(tasks, task)
+		}
+	}
+	return tasks
+}
+
+func (s *NLScheduleService) findTask(req NLScheduleRequest, selector NLScheduleTaskSelector) (*ScheduledTask, error) {
 	if strings.TrimSpace(selector.TaskID) != "" {
-		return s.cron.GetScheduledTask(selector.TaskID)
+		task, err := s.cron.GetScheduledTask(selector.TaskID)
+		if err != nil || task.AdapterType != req.AdapterType || task.UserID != req.UserID || req.UserID == "" {
+			return nil, fmt.Errorf("task not found: %s", selector.TaskID)
+		}
+		return task, nil
 	}
 	nameContains := strings.TrimSpace(selector.NameContains)
 	if nameContains == "" {
 		return nil, fmt.Errorf("task selector is required")
 	}
 
-	tasks := s.cron.GetScheduledTasksByAdapter(adapterType)
+	tasks := s.tasksForRequester(req)
 	var matched []*ScheduledTask
 	for _, task := range tasks {
 		if strings.Contains(task.Name, nameContains) {

@@ -708,7 +708,9 @@ func (h *Handler) handleBatchedMessage(ctx context.Context, msg *WeixinMessage) 
 
 	// Record context token for proactive replies.
 	h.mu.Lock()
-	h.lastContextTokens[userID] = msg.ContextToken
+	if msg.ContextToken != "" {
+		h.lastContextTokens[userID] = msg.ContextToken
+	}
 	h.mu.Unlock()
 
 	// Send typing indicator in background.
@@ -733,7 +735,7 @@ func (h *Handler) handleBatchedMessage(ctx context.Context, msg *WeixinMessage) 
 	// Quick reply: try to interpret non-command text as an answer to a pending
 	// question or permission request (same as dingtalk's handleQuickReply).
 	if !strings.HasPrefix(strings.TrimSpace(userText), "/") {
-		if reply, handled := h.handleQuickReply(ctx, userID, userText, msg.ContextToken); handled {
+		if reply, handled := h.handleQuickReply(ctx, userID, chatID, userText, msg.ContextToken); handled {
 			if reply != "" {
 				_ = h.sendTextChunks(userID, reply, msg.ContextToken)
 			}
@@ -754,15 +756,8 @@ func (h *Handler) handleBatchedMessage(ctx context.Context, msg *WeixinMessage) 
 	// Commands (/new /abort /status …) still work — tryCommand runs before
 	// this gate and is never blocked.
 	if sessionID, ok := h.adapter.GetSessionForUser(userID); ok && sessionID != "" {
-		if prompt, hasPrompt := h.client.GetOldestPendingPrompt(sessionID); hasPrompt {
-			var hint string
-			if prompt.IsPermission {
-				hint = "⚠️ 当前有一个待确认的权限请求，请先回复：允许 / 拒绝 / 始终允许。"
-			} else {
-				hint = "⚠️ 当前有一个待回答的问题，请先回复选项编号或文字后再继续。"
-			}
-			_ = h.enqueueAsyncText(userID, sessionID, ctxToken, "info", hint, true)
-			return nil
+		if blocked, err := h.resendPendingPrompt(ctx, userID, sessionID, ctxToken); blocked || err != nil {
+			return err
 		}
 	}
 
@@ -834,7 +829,9 @@ func (h *Handler) tryCommand(ctx context.Context, userID, chatID, text string, m
 	case "/todo", "/todos", "任务":
 		return h.handleTodo(userID), true
 	case "/abort", "/stop", "停止":
-		return h.handleAbort(ctx, userID), true
+		return h.handleAbort(ctx, userID, chatID), true
+	case "/skip":
+		return h.handleSkipQuestion(ctx, userID, chatID), true
 	case "/status", "状态":
 		return h.handleStatus(userID), true
 	case "/undo", "/revert", "撤销":
@@ -927,7 +924,7 @@ func (h *Handler) tryCommand(ctx context.Context, userID, chatID, text string, m
 	// /answer <answer>
 	if strings.HasPrefix(text, "/answer ") {
 		answer := strings.TrimSpace(strings.TrimPrefix(text, "/answer "))
-		return h.handleAnswerCommand(ctx, userID, answer), true
+		return h.handleAnswerCommand(ctx, userID, chatID, answer), true
 	}
 
 	// /crontask ...
@@ -978,27 +975,27 @@ func (h *Handler) dispatchToOpenCode(ctx context.Context, userID, chatID, conten
 		h.adapter.MapUserToSession(userID, sessionID)
 	}
 
-	// WeChat iLink is aggressively rate-limited, so verbose thinking is still
-	// suppressed. Tool/todo updates and occasional non-final text previews are
-	// sent as skippable progress, while the final answer remains critical.
 	var fullReplyMu sync.Mutex
 	var fullReply strings.Builder
 	lastSentLength := 0
 
 	enqueueBufferedTail := func(eventType string, critical bool) error {
 		fullReplyMu.Lock()
-		unsent := stripDSMLMarkup(fullReply.String()[lastSentLength:])
-		currentLen := fullReply.Len()
-		fullReplyMu.Unlock()
-		if strings.TrimSpace(unsent) == "" {
-			return nil
-		}
-		if err := h.enqueueAsyncText(userID, sessionID, ctxToken, eventType, unsent, critical); err != nil {
+		defer fullReplyMu.Unlock()
+		mediaPaths, text := extractMediaDirective(stripDSMLMarkup(fullReply.String()[lastSentLength:]))
+		if err := h.enqueueAsyncText(userID, sessionID, ctxToken, eventType, text, critical); err != nil {
 			return err
 		}
-		fullReplyMu.Lock()
-		lastSentLength = currentLen
-		fullReplyMu.Unlock()
+		lastSentLength = fullReply.Len()
+		if len(mediaPaths) > 0 {
+			go func() {
+				for _, path := range mediaPaths {
+					if err := h.sendMediaFile(userID, path, "", ctxToken); err != nil {
+						log.Printf("wechat: media send failed user=%s path=%s err=%v", userID, path, err)
+					}
+				}
+			}()
+		}
 		return nil
 	}
 
@@ -1017,6 +1014,7 @@ func (h *Handler) dispatchToOpenCode(ctx context.Context, userID, chatID, conten
 		Content:            content,
 		Agent:              agentName,
 		Streaming:          true,
+		ResultOnly:         true,
 		Attachments:        attachments,
 	}, func(chunk string) error {
 		// Session mapping. Always intercept ses_* chunks (they are the
@@ -1039,53 +1037,24 @@ func (h *Handler) dispatchToOpenCode(ctx context.Context, userID, chatID, conten
 			return nil
 		}
 
-		// Thinking, tool, and step progress are suppressed for WeChat.
-		// WeChat iLink is aggressively rate-limited, so only the final result,
-		// todo updates, permissions, and questions are sent. Intermediate
-		// tool/step progress would flood the queue and trigger rate-limit
-		// cooldowns, delaying the final result.
-		if strings.HasPrefix(chunk, opencode.ThinkingSignalPrefix) {
-			return nil
-		}
-		if strings.HasPrefix(chunk, opencode.ToolSignalPrefix) {
-			return nil
-		}
-		if strings.HasPrefix(chunk, opencode.StepSignalPrefix) {
-			return nil
-		}
-
-		// Todo signal → critical path. Todo updates must be delivered in full
-		// and in order — they are the user's primary progress indicator.
-		// critical=true ensures they are never dropped by TTL expiry.
+		// Todo signal → critical path. Todo updates are the user's task
+		// checklist, not intermediate reasoning, so they are delivered in full
+		// and in order. critical=true keeps them out of TTL expiry, and the
+		// "todo" event type maps to PriorityNormal so a permission prompt can
+		// still jump ahead.
 		if strings.HasPrefix(chunk, opencode.TodoSignalPrefix) {
 			msg := strings.TrimSpace(strings.TrimPrefix(chunk, opencode.TodoSignalPrefix))
 			if msg != "" {
-				if err := h.enqueueAsyncText(userID, sessionID, ctxToken, "todo", msg, true); err != nil {
+				todoSessionID, _ := h.adapter.GetSessionForUser(userID)
+				if err := h.enqueueAsyncText(userID, todoSessionID, ctxToken, "todo", msg, true); err != nil {
 					log.Printf("wechat: ⚠️ todo enqueue failed user=%s: %v", userID, err)
 				}
 			}
 			return nil
 		}
 
-		// Wait-hint signal → lightweight informational message
-		// ("⏳ 正在处理中，无需操作，请稍候..."). Delivered fire-and-forget in
-		// its own goroutine with the SHORT regular backoff (4×3s): it must
-		// never block the streaming callback and must never use the critical
-		// ~10min retry path reserved for real permission/question prompts.
-		// Blocking here previously froze the entire SSE event loop for up to
-		// 10 minutes under rate limiting (hint sent while session is active).
-		if strings.HasPrefix(chunk, opencode.WaitHintSignalPrefix) {
-			msg := strings.TrimSpace(strings.TrimPrefix(chunk, opencode.WaitHintSignalPrefix))
-			if msg != "" {
-				log.Printf("wechat: wait-hint received user=%s session=%s msg_len=%d — non-blocking send", userID, sessionID, len([]rune(msg)))
-				go h.sendWaitHint(userID, msg, ctxToken)
-			}
-			return nil
-		}
-
 		// Question signal → critical path. Enqueued as PriorityHigh so it
-		// jumps ahead of any queued progress content and is never parked or
-		// dropped (critical=true → no TTL). Missing a question/permission is
+		// jumps ahead of queued results. Missing a question/permission is
 		// a worse failure mode than missing tool/step progress — the session
 		// blocks waiting for user input that never arrives.
 		if strings.HasPrefix(chunk, opencode.QuestionSignalPrefix) {
@@ -1135,7 +1104,8 @@ func (h *Handler) dispatchToOpenCode(ctx context.Context, userID, chatID, conten
 					}
 				}
 
-				_ = h.enqueueAsyncText(userID, sessionID, ctxToken, "question", msg, true)
+				promptSessionID, _ := h.adapter.GetSessionForUser(userID)
+				return h.enqueueAsyncText(userID, promptSessionID, ctxToken, "question", msg, true)
 			}
 			return nil
 		}
@@ -1166,35 +1136,15 @@ func (h *Handler) dispatchToOpenCode(ctx context.Context, userID, chatID, conten
 	h.acknowledgeCapture(captureInput)
 
 	fullReplyMu.Lock()
-	accumulatedContent := fullReply.String()
-	unsent := stripDSMLMarkup(accumulatedContent[lastSentLength:])
+	if fullReply.Len() == 0 {
+		fullReply.WriteString(response.Reply)
+	}
 	fullReplyMu.Unlock()
-
-	// Detect MEDIA: directives in accumulated content for media dispatch.
-	mediaPaths, _ := extractMediaDirective(accumulatedContent)
-
-	if strings.TrimSpace(unsent) != "" {
-		log.Printf("wechat: 📦 queueing final message (%d total, %d unsent)", len(accumulatedContent), len(unsent))
-		if sendErr := enqueueBufferedTail("final", true); sendErr != nil {
-			log.Printf("wechat: ⚠️ final enqueue failed user=%s: %v", userID, sendErr)
-		}
-	} else if len(accumulatedContent) == 0 {
-		if sendErr := h.enqueueUnstreamedResponse(userID, sessionID, ctxToken, response, len(mediaPaths) > 0); sendErr != nil {
-			log.Printf("wechat: response enqueue failed user=%s: %v", userID, sendErr)
-		}
-	} else {
-		log.Printf("wechat: all content already sent (%d bytes)", len(accumulatedContent))
+	if sendErr := enqueueBufferedTail("final", true); sendErr != nil {
+		log.Printf("wechat: final enqueue failed user=%s: %v", userID, sendErr)
 	}
 	if response.Deferred {
 		log.Printf("wechat: delivery deferred to background retry user=%s session=%s", userID, response.SessionID)
-	}
-
-	// Send media files detected via MEDIA: directives
-	for _, mediaPath := range mediaPaths {
-		log.Printf("wechat: 📤 sending media from MEDIA: directive: %s", mediaPath)
-		if err := h.sendMediaFile(userID, mediaPath, "", ctxToken); err != nil {
-			log.Printf("wechat: ⚠️ media send failed user=%s path=%s err=%v", userID, mediaPath, err)
-		}
 	}
 }
 
@@ -1454,16 +1404,6 @@ func (h *Handler) sendCommandReply(userID, text, ctxToken string) {
 	}
 }
 
-func (h *Handler) enqueueUnstreamedResponse(userID, sessionID, ctxToken string, response opencode.Response, hasMedia bool) error {
-	if strings.TrimSpace(response.Reply) != "" {
-		return h.enqueueAsyncText(userID, sessionID, ctxToken, "sync_reply", stripDSMLMarkup(response.Reply), true)
-	}
-	if !response.Deferred && !hasMedia {
-		return h.enqueueAsyncText(userID, sessionID, ctxToken, "done", "✅ 处理完成", true)
-	}
-	return nil
-}
-
 func (h *Handler) enqueueAsyncText(userID, sessionID, ctxToken, eventType, text string, critical bool) error {
 	if strings.TrimSpace(text) == "" {
 		return nil
@@ -1495,11 +1435,13 @@ func (h *Handler) sendQueuedText(item *queuedOutboundText) error {
 	if err != nil && errors.Is(err, ErrSessionExpired) && effectiveToken != "" {
 		log.Printf("wechat: queued send session expired user=%s; retrying tokenless", item.UserID)
 		h.mu.Lock()
-		delete(h.lastContextTokens, item.UserID)
+		fresh := h.lastContextTokens[item.UserID]
+		if fresh == effectiveToken {
+			delete(h.lastContextTokens, item.UserID)
+			fresh = ""
+		}
 		h.mu.Unlock()
-		effectiveToken = ""
-		h.trackSentText(item.UserID, item.Content)
-		err = h.weClient.SendTextWithClientID(item.UserID, item.Content, "", item.ClientID)
+		err = h.weClient.SendTextWithClientID(item.UserID, item.Content, fresh, item.ClientID)
 	}
 	return err
 }
@@ -1524,6 +1466,7 @@ func (h *Handler) helpText() string {
 /diff 或 变更     - 查看文件变更
 /cmd <命令>       - 在会话中执行 shell 命令
 /answer <回复>    - 回答待确认问题
+/skip             - 跳过待回答的问题
 /retry            - 重试上一条消息
 /sessions         - 列出我的会话
 /switch <序号>    - 切换到指定会话继续
@@ -1566,8 +1509,30 @@ func (h *Handler) handleTodo(userID string) string {
 	return fmt.Sprintf("📋 当前会话: %s\n（请直接发送消息查询任务进度）", sessionID[:min(8, len(sessionID))])
 }
 
-func (h *Handler) handleAbort(ctx context.Context, userID string) string {
+func (h *Handler) sessionForPromptChat(userID, chatID string) (string, bool) {
 	sessionID, ok := h.adapter.GetSessionForUser(userID)
+	if !ok || sessionID == "" || chatID == "" {
+		return "", false
+	}
+	bound, found := h.client.GetSessionForThread(chatID)
+	return sessionID, found && bound == sessionID
+}
+
+func (h *Handler) handleSkipQuestion(ctx context.Context, userID, chatID string) string {
+	if sessionID, ok := h.sessionForPromptChat(userID, chatID); ok {
+		if question, pending := h.client.GetLatestPendingQuestion(sessionID); pending {
+			if err := h.client.RejectQuestion(ctx, question.ID); err != nil {
+				log.Printf("wechat: skip question: %v", err)
+				return "❌ 跳过问题失败，请重试"
+			}
+			return "✅ 已提交跳过问题请求"
+		}
+	}
+	return "当前聊天没有可跳过的问题。权限请回复「拒绝」。"
+}
+
+func (h *Handler) handleAbort(ctx context.Context, userID, chatID string) string {
+	sessionID, ok := h.sessionForPromptChat(userID, chatID)
 	if !ok {
 		return "❌ 当前没有活跃会话"
 	}
@@ -1655,6 +1620,22 @@ func isRecoverableBody(eventType string) bool {
 	}
 }
 
+func (h *Handler) resendPendingPrompt(ctx context.Context, userID, sessionID, ctxToken string) (bool, error) {
+	if _, pending := h.client.GetOldestPendingPrompt(sessionID); !pending {
+		return false, nil
+	}
+	refreshCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if _, err := h.client.RefreshPendingPrompts(refreshCtx, []string{sessionID}); err != nil {
+		return false, fmt.Errorf("wechat: verify pending prompt for session %s: %w", sessionID, err)
+	}
+	prompt, pending := h.client.GetOldestPendingPrompt(sessionID)
+	if !pending {
+		return false, nil
+	}
+	return true, h.enqueueAsyncText(userID, sessionID, ctxToken, "question", formatPendingPrompt(prompt), true)
+}
+
 func (h *Handler) refreshParkedPrompts(ctx context.Context, userFilter, sessionFilter string) (int, error) {
 	targets, err := h.outbound.parkedPromptTargets(userFilter, sessionFilter)
 	if err != nil || len(targets) == 0 {
@@ -1698,10 +1679,7 @@ func (h *Handler) refreshParkedPrompts(ctx context.Context, userFilter, sessionF
 		if next == nil {
 			continue
 		}
-		msg := formatQuestionPrompt(next)
-		if next.IsPermission {
-			msg = formatPermissionPrompt(next)
-		}
+		msg := formatPendingPrompt(next)
 		// Never silently change the user's current session to an old one.
 		if current, ok := h.adapter.GetSessionForUser(target.UserID); !ok || current != target.SessionID {
 			msg = fmt.Sprintf("会话 %s 有待回答请求，请先发送 /switch %s 再回复。\n\n%s",
@@ -1837,8 +1815,8 @@ func (h *Handler) handleCmd(_ context.Context, userID, command, ctxToken string)
 	return fmt.Sprintf("🖥️ 命令执行中，最长等待 %.0f 分钟…", cmdExecTimeout.Minutes())
 }
 
-func (h *Handler) handleAnswerCommand(ctx context.Context, userID, answer string) string {
-	sessionID, ok := h.adapter.GetSessionForUser(userID)
+func (h *Handler) handleAnswerCommand(ctx context.Context, userID, chatID, answer string) string {
+	sessionID, ok := h.sessionForPromptChat(userID, chatID)
 	if !ok {
 		return "❌ 当前没有活跃会话"
 	}
@@ -1848,7 +1826,7 @@ func (h *Handler) handleAnswerCommand(ctx context.Context, userID, answer string
 	if hasP {
 		resp := replyToPermissionResponse(answer)
 		if resp == "" {
-			resp = "once"
+			return "❌ 请明确回复：允许 / 拒绝 / 始终允许"
 		}
 		if err := h.client.RespondToPermission(ctx, permission.ID, resp); err != nil {
 			return fmt.Sprintf("❌ 权限回复失败: %v", err)
@@ -2173,6 +2151,20 @@ func (h *Handler) handleRefresh(ctx context.Context) string {
 }
 
 func (h *Handler) handleListSkills(ctx context.Context) string {
+	if skills, err := h.client.ListSkills(ctx); err == nil {
+		if len(skills) == 0 {
+			return "暂无可用技能。"
+		}
+		var reply strings.Builder
+		reply.WriteString("可用技能\n")
+		for _, skill := range skills[:min(len(skills), 20)] {
+			fmt.Fprintf(&reply, "\n%s - %s", skill.Name, skill.Description)
+		}
+		if len(skills) > 20 {
+			fmt.Fprintf(&reply, "\n另有 %d 个技能", len(skills)-20)
+		}
+		return reply.String()
+	}
 	agents, err := h.client.ListAgents(ctx)
 	if err != nil {
 		return fmt.Sprintf("❌ 获取技能列表失败: %v", err)
@@ -2957,8 +2949,8 @@ func (h *Handler) fetchCDNBytes(media *CDNMedia) ([]byte, error) {
 // WeChat uses a sequential (FIFO) prompt flow: only the oldest pending
 // permission/question is shown to the user at a time. After the user answers
 // it, the next pending prompt (if any) is automatically sent.
-func (h *Handler) handleQuickReply(ctx context.Context, userID, content, ctxToken string) (string, bool) {
-	sessionID, ok := h.adapter.GetSessionForUser(userID)
+func (h *Handler) handleQuickReply(ctx context.Context, userID, chatID, content, ctxToken string) (string, bool) {
+	sessionID, ok := h.sessionForPromptChat(userID, chatID)
 	if !ok {
 		return "", false
 	}
@@ -3093,6 +3085,13 @@ func (h *Handler) getNextPendingPromptMessage(sessionID string) string {
 	return msg
 }
 
+func formatPendingPrompt(q *opencode.Question) string {
+	if q.IsPermission {
+		return formatPermissionPrompt(q)
+	}
+	return formatQuestionPrompt(q)
+}
+
 // formatPermissionPrompt builds a concise display message for a pending permission.
 func formatPermissionPrompt(q *opencode.Question) string {
 	var b strings.Builder
@@ -3182,14 +3181,6 @@ func formatQuestionOptions(q *opencode.Question) string {
 // minGap pacing.
 func (h *Handler) sendTextChunks(userID, text, ctxToken string) error {
 	return h.enqueueAsyncText(userID, "", ctxToken, "generic", text, true)
-}
-
-// sendWaitHint delivers an informational waiting hint ("⏳ 正在处理中...")
-// as a best-effort, skippable, low-priority message with a TTL. It never
-// blocks the streaming callback and is dropped under congestion rather than
-// crowding out real content.
-func (h *Handler) sendWaitHint(userID, text, ctxToken string) {
-	_ = h.enqueueAsyncText(userID, "", ctxToken, "skippable", text, false)
 }
 
 // --- Outbound Media Sending ---

@@ -616,6 +616,20 @@ PROXY_LOCAL_OPENCODE_ADDR=127.0.0.1:4096
 | `RETRY_QUEUE_MAX_RETRIES` | `3` | 每条消息最大重试 |
 | `RETRY_QUEUE_BATCH_SIZE` | `20` | 每次批量大小 |
 
+### 定时任务通知免打扰
+
+| 变量 | 默认值 | 说明 |
+|------|--------|------|
+| `CRON_NOTIFY_QUIET_HOURS_ENABLED` | `false` | 延迟免打扰时段内完成的定时任务通知 |
+| `CRON_NOTIFY_QUIET_HOURS_START` | `22:00` | 免打扰开始时间（`HH:MM`） |
+| `CRON_NOTIFY_QUIET_HOURS_END` | `08:00` | 免打扰结束时间（`HH:MM`），支持跨午夜 |
+| `CRON_NOTIFY_TIMEZONE` | `Asia/Shanghai` | 免打扰时段使用的时区 |
+
+开启后，任务仍按 Cron 时间执行并生成结果；结果通知会持久化到
+`<OPENCODE_DIRECTORY>/cron/cron_notifications.json`，在免打扰结束后按原渠道发送。
+同一聊天到点的多条通知会合并。关闭开关不会立即倾倒已经暂存的通知。
+配置在网关启动时读取，修改后需要重启网关生效。
+
 ---
 
 ## Docker 部署

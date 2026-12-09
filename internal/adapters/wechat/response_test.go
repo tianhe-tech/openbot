@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -13,45 +14,94 @@ import (
 	"github.com/user/opencode-gateway/internal/opencode"
 )
 
-func TestUnstreamedResponseDoesNotCompleteBackgroundRetry(t *testing.T) {
-	tests := []struct {
-		name     string
-		response opencode.Response
-		media    bool
-		want     string
-	}{
-		{name: "background retry", response: opencode.Response{Deferred: true}},
-		{name: "partial reply with background retry", response: opencode.Response{Deferred: true, Reply: "partial answer"}, want: "partial answer"},
-		{name: "empty terminal turn", want: "✅ 处理完成"},
-		{name: "media turn", media: true},
-	}
+func TestPromptCommandsRespectChatBinding(t *testing.T) {
+	var mu sync.Mutex
+	var calls []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodGet && r.URL.Path == "/session" {
+			_, _ = w.Write([]byte(`[]`))
+			return
+		}
+		mu.Lock()
+		calls = append(calls, r.Method+" "+r.URL.Path)
+		mu.Unlock()
+		_, _ = w.Write([]byte(`true`))
+	}))
+	defer server.Close()
+	client := opencode.NewClient(server.URL, "")
+	h := &Handler{client: client, adapter: base.NewBidirectionalAdapter("wechat", nil)}
+	h.adapter.MapUserToSession("alice", "ses_one")
+	client.BindSessionToThread("chat_one", "ses_one")
+	client.StorePendingQuestion(&opencode.Question{ID: "que_one", SessionID: "ses_one"})
+	client.StorePendingQuestion(&opencode.Question{ID: "per_one", SessionID: "ses_one", IsPermission: true})
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			var sent []queuedOutboundText
-			queue, err := newOutboundTextQueue(filepath.Join(t.TempDir(), "response.db"), time.Second, 1600,
-				func(item *queuedOutboundText) error { sent = append(sent, *item); return nil })
+	for _, tc := range []struct{ chat, command, want string }{
+		{"chat_two", "/skip", "没有可跳过"},
+		{"chat_two", "/abort", "没有活跃会话"},
+		{"chat_one", "/answer 不确定", "请明确回复"},
+		{"chat_one", "/skip", "已提交跳过"},
+		{"chat_one", "停止", "已发送中止"},
+	} {
+		reply, handled := h.tryCommand(context.Background(), "alice", tc.chat, tc.command, nil)
+		if !handled || !strings.Contains(reply, tc.want) {
+			t.Fatalf("%s in %s returned %q, handled=%v", tc.command, tc.chat, reply, handled)
+		}
+	}
+	mu.Lock()
+	got := strings.Join(calls, ", ")
+	mu.Unlock()
+	if got != "POST /question/que_one/reject, POST /session/ses_one/abort" {
+		t.Fatalf("unexpected requests: %s", got)
+	}
+}
+
+func TestNewWechatContextResendsOnlyPendingPermission(t *testing.T) {
+	for _, pending := range []bool{true, false} {
+		name := "already answered"
+		if pending {
+			name = "still pending"
+		}
+		t.Run(name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				if r.URL.Path == "/permission" && pending {
+					_, _ = w.Write([]byte(`[{"id":"per_current","sessionID":"ses_current","permission":"external_directory","patterns":["/tmp/*"]}]`))
+					return
+				}
+				_, _ = w.Write([]byte(`[]`))
+			}))
+			defer server.Close()
+			queue, err := newOutboundTextQueue(filepath.Join(t.TempDir(), "outbound.db"), time.Hour, 1600, func(*queuedOutboundText) error { return nil })
 			if err != nil {
 				t.Fatal(err)
 			}
 			defer queue.Stop()
-			queue.setMinGap(0)
-			handler := &Handler{outbound: queue}
-			if err := handler.enqueueUnstreamedResponse("alice", "ses_original", "token", tt.response, tt.media); err != nil {
+			if err := queue.EnqueueText("alice", "ses_current", "expired", "question", "old body", true); err != nil {
 				t.Fatal(err)
 			}
-			did, err := queue.dispatchOne()
-			if err != nil {
+			if err := queue.classifyStartup(); err != nil {
 				t.Fatal(err)
 			}
-			if tt.want == "" {
-				if did || len(sent) != 0 {
-					t.Fatalf("unexpected completion output while another owner handles delivery: %+v", sent)
+			client := opencode.NewClient(server.URL, "")
+			client.StorePendingQuestion(&opencode.Question{ID: "per_current", SessionID: "ses_current", IsPermission: true})
+			h := &Handler{client: client, outbound: queue}
+			blocked, err := h.resendPendingPrompt(context.Background(), "alice", "ses_current", "fresh-token")
+			if err != nil || blocked != pending {
+				t.Fatalf("unexpected gate result blocked=%t err=%v", blocked, err)
+			}
+			stats, err := queue.snapshotStats()
+			if err != nil || (stats.Pending == 1) != pending || stats.Parked != 1 {
+				t.Fatalf("unexpected queue state %+v, err=%v", stats, err)
+			}
+			if pending {
+				var body, token string
+				if err := queue.db.QueryRow(`SELECT content, context_token FROM wechat_outbound_queue WHERE parked = 0`).Scan(&body, &token); err != nil {
+					t.Fatal(err)
 				}
-				return
-			}
-			if !did || len(sent) != 1 || sent[0].Content != tt.want || sent[0].UserID != "alice" || sent[0].ContextToken != "token" {
-				t.Fatalf("wrong delivered content or recipient: %+v", sent)
+				if token != "fresh-token" || !strings.Contains(body, "/tmp/*") {
+					t.Fatalf("permission did not use current content and context: %q, %q", body, token)
+				}
 			}
 		})
 	}

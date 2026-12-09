@@ -308,13 +308,21 @@ func (h *Handler) handleIncomingMessage(ctx context.Context, msg incomingMessage
 
 	// ========== 检查是否是快速回复（权限或问题回答）==========
 	content := strings.TrimSpace(msg.Content)
+	switch {
+	case content == "/abort", content == "/stop", content == "停止":
+		return h.handleAbort(ctx, target, msg.UserID)
+	case content == "/skip":
+		return h.handleSkipQuestion(ctx, target, msg.UserID)
+	case content == "/answer", strings.HasPrefix(content, "/answer "):
+		return h.handleAnswer(ctx, target, msg.UserID, content)
+	}
 	if handled, err := h.handleTokenOverflowQuickReply(ctx, target, msg, content); handled || err != nil {
 		if handled {
 			return "handled", nil
 		}
 		return "", err
 	}
-	sessionID, hasSession := h.adapter.GetSessionForUser(msg.UserID)
+	sessionID, hasSession := h.sessionForPromptTarget(msg.UserID, target)
 
 	if hasSession {
 		log.Printf("feishu: checking quick reply '%s' for user %s (session: %s)", content, userLabel, sessionID[:min(8, len(sessionID))])
@@ -332,7 +340,11 @@ func (h *Handler) handleIncomingMessage(ctx context.Context, msg incomingMessage
 			log.Printf("feishu: user %s replied '%s' (bytes=% X) to permission %s (session: %s)",
 				userLabel, content, []byte(content), permission.ID, sessionID[:min(8, len(sessionID))])
 
-			englishResponse := parsePermissionReply(content)
+			replyText := content
+			if msg.MessageType == "audio" || msg.MessageType == "voice" {
+				replyText = strings.TrimPrefix(replyText, "[语音转文字]")
+			}
+			englishResponse := parsePermissionReply(replyText)
 			if englishResponse == "" {
 				log.Printf("feishu: unrecognized permission reply from %s: raw=%q bytes=% X", userLabel, content, []byte(content))
 				if hasQuestion {
@@ -428,11 +440,6 @@ func (h *Handler) handleIncomingMessage(ctx context.Context, msg incomingMessage
 
 	if content == "/help" || content == "帮助" {
 		return h.handleHelp(ctx, target)
-	}
-
-	// Handle /abort command to abort running session
-	if content == "/abort" || content == "/stop" || content == "停止" {
-		return h.handleAbort(ctx, target, msg.UserID)
 	}
 
 	// Handle /retry command
@@ -565,11 +572,6 @@ func (h *Handler) handleIncomingMessage(ctx context.Context, msg incomingMessage
 	// Handle /crontask command for scheduled tasks
 	if strings.HasPrefix(content, "/crontask") {
 		return h.handleCronTask(ctx, target, msg.UserID, content)
-	}
-
-	// Handle /answer command to answer pending questions
-	if strings.HasPrefix(content, "/answer ") {
-		return h.handleAnswer(ctx, target, msg.UserID, content)
 	}
 
 	// Handle natural-language scheduling for plain text.
@@ -879,6 +881,7 @@ func (h *Handler) handleIncomingMessage(ctx context.Context, msg incomingMessage
 		Content:         sendContent,
 		Agent:           agentName,
 		Streaming:       true,
+		ResultOnly:      true,
 		Attachments:     msg.Attachments,
 		Metadata:        metadata,
 	}, callback)
@@ -2288,7 +2291,16 @@ func (h *Handler) handleListSkills(ctx context.Context, target chatTarget) (stri
 		return "", err
 	}
 
-	customSkills := listCustomSkillsForDisplay(h.client.Directory())
+	var customSkills []customSkillItem
+	skills, skillErr := h.client.ListSkills(ctx)
+	if skillErr != nil {
+		log.Printf("opencode: skill catalog unavailable, using local discovery: %v", skillErr)
+		customSkills = listCustomSkillsForDisplay(h.client.Directory())
+	} else {
+		for _, skill := range skills {
+			customSkills = append(customSkills, customSkillItem{Name: skill.Name, Source: "OpenCode"})
+		}
+	}
 
 	// Build response message
 	var reply strings.Builder
@@ -2623,32 +2635,42 @@ func (h *Handler) handleDevCore(ctx context.Context, target chatTarget, content 
 	}
 }
 
-// handleAbort handles abort command to abort running session
-func (h *Handler) handleAbort(ctx context.Context, target chatTarget, userID string) (string, error) {
-	// 获取用户的session
+func (h *Handler) sessionForPromptTarget(userID string, target chatTarget) (string, bool) {
 	sessionID, ok := h.adapter.GetSessionForUser(userID)
+	if !ok || sessionID == "" || target.receiveID == "" {
+		return "", false
+	}
+	data := h.adapter.SessionData(sessionID)
+	if data["receive_id"] != target.receiveID || data["receive_id_type"] != target.receiveIDType {
+		return "", false
+	}
+	return sessionID, true
+}
+
+func (h *Handler) handleAbort(ctx context.Context, target chatTarget, userID string) (string, error) {
+	sessionID, ok := h.sessionForPromptTarget(userID, target)
 	if !ok {
-		_ = h.sendTextChunks(ctx, target, "❌ 未找到活动的会话")
-		return "handled", nil
+		return "handled", h.sendTextChunks(ctx, target, "❌ 当前聊天没有可中止的会话")
 	}
-
-	// 检查session是否正在运行
-	if !h.client.IsSessionRunning(sessionID) {
-		_ = h.sendTextChunks(ctx, target, "ℹ️ 当前没有正在运行的任务")
-		return "handled", nil
-	}
-
-	// 中止session
-	log.Printf("feishu: aborting session %s for user %s", sessionID[:8], userID)
 	if err := h.client.AbortSession(ctx, sessionID); err != nil {
-		errMsg := fmt.Sprintf("❌ 中止任务失败: %v", err)
-		_ = h.sendTextChunks(ctx, target, errMsg)
-		log.Printf("feishu: failed to abort session %s: %v", sessionID, err)
+		_ = h.sendTextChunks(ctx, target, "❌ 中止任务失败，请重试")
 		return "", err
 	}
+	return "handled", h.sendTextChunks(ctx, target, "✅ 已向 OpenCode 请求中止任务")
+}
 
-	_ = h.sendTextChunks(ctx, target, "✅ 任务已中止")
-	return "handled", nil
+func (h *Handler) handleSkipQuestion(ctx context.Context, target chatTarget, userID string) (string, error) {
+	sessionID, ok := h.sessionForPromptTarget(userID, target)
+	if ok {
+		if question, pending := h.client.GetLatestPendingQuestion(sessionID); pending {
+			if err := h.client.RejectQuestion(ctx, question.ID); err != nil {
+				_ = h.sendTextChunks(ctx, target, "❌ 跳过问题失败，请重试")
+				return "", err
+			}
+			return "handled", h.sendTextChunks(ctx, target, "✅ 已提交跳过问题请求")
+		}
+	}
+	return "handled", h.sendTextChunks(ctx, target, "当前聊天没有可跳过的问题。权限请回复「拒绝」。")
 }
 
 // handleNewSession 处理创建新会话命令.
@@ -3348,6 +3370,10 @@ func (h *Handler) handleAnswer(ctx context.Context, target chatTarget, userID, c
 	// 解析命令:
 	// 1) /answer <answer>
 	// 2) /answer <questionID> <answer>
+	sessionID, ok := h.sessionForPromptTarget(userID, target)
+	if !ok {
+		return "handled", h.sendTextChunks(ctx, target, "❌ 当前聊天没有可回复的会话")
+	}
 	parts := strings.Fields(content)
 	if len(parts) < 2 {
 		msg := h.buildPendingRequirementHint(userID)
@@ -3363,12 +3389,6 @@ func (h *Handler) handleAnswer(ctx context.Context, target chatTarget, userID, c
 		questionID = parts[1]
 		answer = strings.Join(parts[2:], " ")
 	} else {
-		sessionID, ok := h.adapter.GetSessionForUser(userID)
-		if !ok {
-			_ = h.sendTextChunks(ctx, target, "❌ 当前没有活跃会话，无法定位待确认问题")
-			return "handled", nil
-		}
-
 		if permission, ok := h.client.GetLatestPendingPermission(sessionID); ok {
 			questionID = permission.ID
 		} else if question, ok := h.client.GetLatestPendingQuestion(sessionID); ok {
@@ -3382,14 +3402,14 @@ func (h *Handler) handleAnswer(ctx context.Context, target chatTarget, userID, c
 
 	// 获取问题
 	question, ok := h.client.GetPendingQuestion(questionID)
-	if !ok {
+	if !ok || question.SessionID != sessionID {
 		msg := fmt.Sprintf("❌ 找不到问题 %s\n\n可能原因:\n• 问题已被回答\n• 问题ID不正确\n• 问题已过期", questionID)
 		_ = h.sendTextChunks(ctx, target, msg)
 		return "handled", nil
 	}
 
 	// 如果有选项，验证答案
-	if len(question.Options) > 0 {
+	if !question.IsPermission && len(question.Options) > 0 {
 		// 尝试解析为数字索引
 		if idx, err := strconv.Atoi(answer); err == nil {
 			if idx < 1 || idx > len(question.Options) {
@@ -3441,35 +3461,17 @@ func (h *Handler) handleAnswer(ctx context.Context, target chatTarget, userID, c
 // API value: "once" (allow once), "reject" (deny), "always" (always allow), or "" (unrecognized).
 func parsePermissionReply(content string) string {
 	norm := strings.ToLower(strings.TrimSpace(content))
-	// Strip common punctuation and zero-width chars
-	norm = strings.Map(func(r rune) rune {
-		switch r {
-		case ' ', '\t', ',', '，', '.', '。', '!', '！', '?', '？', '\u200b', '\u200c', '\u200d', '\ufeff':
-			return -1
-		}
-		return r
-	}, norm)
-
-	alwaysTokens := []string{"3", "always", "始终允许", "始终", "一直允许", "总是允许", "濮嬬粓鍏佽", "濮嬬粓", "涓€鐩村厑璁", "鎬绘槸鍏佽"}
-	rejectTokens := []string{"2", "deny", "reject", "no", "n", "拒绝", "不同意", "不允许", "取消", "鎷掔粷", "涓嶅悓鎰", "鍙栨秷", "涓嶅厑璁"}
-	allowTokens := []string{"1", "allow", "yes", "y", "ok", "okay", "允许", "同意", "确认", "可以", "行", "鍏佽", "鍚屾剰", "纭", "鍙互"}
-
-	for _, t := range alwaysTokens {
-		if strings.Contains(norm, strings.ToLower(t)) {
-			return "always"
-		}
+	norm = strings.TrimSpace(strings.TrimRight(norm, "。.!！"))
+	switch norm {
+	case "3", "always", "始终允许", "始终", "一直允许", "总是允许":
+		return "always"
+	case "2", "deny", "reject", "no", "n", "拒绝", "不同意", "不允许", "取消":
+		return "reject"
+	case "1", "once", "allow", "yes", "y", "ok", "okay", "允许", "同意", "确认", "可以", "行":
+		return "once"
+	default:
+		return ""
 	}
-	for _, t := range rejectTokens {
-		if strings.Contains(norm, strings.ToLower(t)) {
-			return "reject"
-		}
-	}
-	for _, t := range allowTokens {
-		if strings.Contains(norm, strings.ToLower(t)) {
-			return "once"
-		}
-	}
-	return ""
 }
 
 func (h *Handler) isTokenOverflowErrorText(text string) bool {
@@ -3696,6 +3698,12 @@ func (h *Handler) executeTokenOverflowDecision(ctx context.Context, userID, deci
 
 	// 使用流式模式重试，避免长时间阻塞无反馈（同步模式曾导致 11 分钟无响应）
 	// 与正常流一致的批量发送逻辑：累积内容，按间隔批量发送，避免按字发消息
+	var retryMu sync.Mutex
+	sendRetryText := func(text string) error {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		return h.sendTextChunks(ctx, state.Target, text)
+	}
 	var retryBuf strings.Builder
 	var retryLastSent int
 	retryLastUpdate := time.Now()
@@ -3704,6 +3712,8 @@ func (h *Handler) executeTokenOverflowDecision(ctx context.Context, userID, deci
 	bufferFinalUntilFlush := h.client.IsFinalOnlyEnabled() || h.client.IsThinkingEnabled()
 
 	retryCallback := func(chunk string) error {
+		retryMu.Lock()
+		defer retryMu.Unlock()
 		trimmed := strings.TrimSpace(chunk)
 		if trimmed == "" {
 			return nil
@@ -3723,7 +3733,7 @@ func (h *Handler) executeTokenOverflowDecision(ctx context.Context, userID, deci
 		if chunk == opencode.FlushSignal {
 			unsent := retryBuf.String()[retryLastSent:]
 			if len(unsent) > 0 {
-				if err := h.sendTextChunks(runCtx, state.Target, unsent); err != nil {
+				if err := sendRetryText(unsent); err != nil {
 					log.Printf("feishu: retry flush send failed: %v", err)
 				} else {
 					retryLastSent = retryBuf.Len()
@@ -3742,13 +3752,13 @@ func (h *Handler) executeTokenOverflowDecision(ctx context.Context, userID, deci
 				sigMsg = strings.TrimPrefix(sigMsg, p)
 			}
 			if strings.TrimSpace(sigMsg) != "" {
-				_ = h.sendTextChunks(runCtx, state.Target, strings.TrimSpace(sigMsg))
+				return sendRetryText(strings.TrimSpace(sigMsg))
 			}
 			return nil
 		}
 		// 立即发送的交互式提示消息
 		if isImmediateChunk(trimmed) {
-			return h.sendTextChunks(runCtx, state.Target, chunk)
+			return sendRetryText(chunk)
 		}
 
 		// 累积内容，按间隔批量发送（与正常流一致：300字符 + 5秒间隔）
@@ -3757,7 +3767,7 @@ func (h *Handler) executeTokenOverflowDecision(ctx context.Context, userID, deci
 		now := time.Now()
 		if !bufferFinalUntilFlush && newLen >= retryMinChars && now.Sub(retryLastUpdate) >= retryMinInterval {
 			toSend := retryBuf.String()[retryLastSent:]
-			if err := h.sendTextChunks(runCtx, state.Target, toSend); err != nil {
+			if err := sendRetryText(toSend); err != nil {
 				log.Printf("feishu: retry intermediate send failed: %v", err)
 			} else {
 				retryLastSent = retryBuf.Len()
@@ -3777,6 +3787,7 @@ func (h *Handler) executeTokenOverflowDecision(ctx context.Context, userID, deci
 		Content:         state.Content,
 		Agent:           state.Agent,
 		Streaming:       true,
+		ResultOnly:      true,
 		Attachments:     append([]opencode.Attachment(nil), state.Attachments...),
 		Metadata:        cloneStringMap(state.Metadata),
 	}, retryCallback)
@@ -3787,11 +3798,15 @@ func (h *Handler) executeTokenOverflowDecision(ctx context.Context, userID, deci
 	}
 
 	// 发送剩余未发送的缓冲内容
+	retryMu.Lock()
 	if unsent := retryBuf.String()[retryLastSent:]; len(unsent) > 0 {
-		if err := h.sendTextChunks(runCtx, state.Target, unsent); err != nil {
+		if err := sendRetryText(unsent); err != nil {
 			log.Printf("feishu: retry final send failed: %v", err)
+		} else {
+			retryLastSent = retryBuf.Len()
 		}
 	}
+	retryMu.Unlock()
 
 	if response.SessionID != "" {
 		h.adapter.MapUserToSession(state.UserID, response.SessionID)

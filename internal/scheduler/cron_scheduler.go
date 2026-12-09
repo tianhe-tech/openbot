@@ -31,6 +31,8 @@ type CronScheduler struct {
 	storagePath    string      // 持久化存储路径
 	persistenceMu  sync.Mutex
 	inFlight       map[string]bool
+	// lastNotified 记录每个定时任务上一次已推送的终态，用于抑制连续重复的失败通知。
+	lastNotified map[string]TaskStatus
 }
 
 // NewCronScheduler 创建定时任务调度器
@@ -50,6 +52,7 @@ func NewCronScheduler(taskScheduler *TaskScheduler) *CronScheduler {
 		parser:         parser,
 		storagePath:    "", // 默认不持久化，需要通过 SetStoragePath 设置
 		inFlight:       make(map[string]bool),
+		lastNotified:   make(map[string]TaskStatus),
 	}
 }
 
@@ -290,6 +293,7 @@ func (cs *CronScheduler) RemoveScheduledTask(taskID string) error {
 		return fmt.Errorf("task is running: %s", taskID)
 	}
 	delete(cs.scheduledTasks, taskID)
+	delete(cs.lastNotified, taskID)
 	cs.tasksMu.Unlock()
 
 	// 从cron中移除
@@ -487,6 +491,10 @@ func (cs *CronScheduler) executeScheduledTask(taskID string) {
 		Metadata:    make(map[string]interface{}),
 		CreatedAt:   now,
 		MaxRetries:  3,
+		Timeout:     cs.cronRunTimeout(scheduledTask),
+		ShouldNotify: func(status TaskStatus) bool {
+			return cs.shouldNotifyResult(taskID, status)
+		},
 	}
 
 	// 复制并添加metadata
@@ -541,6 +549,57 @@ func (cs *CronScheduler) executeScheduledTask(taskID string) {
 		cs.taskScheduler.finishTask(task)
 	}
 }
+
+// shouldNotifyResult 决定本次终态是否需要推送到 adapter。
+// 同一 scheduled task 连续失败只通知一次：否则一个每 5 分钟执行的任务在
+// 服务端会话卡住时会每 5 分钟刷一条失败消息（生产日志里 88073/88213/88347 即此问题）。
+// 一旦恢复成功，下一次失败会重新通知。
+func (cs *CronScheduler) shouldNotifyResult(taskID string, status TaskStatus) bool {
+	cs.tasksMu.Lock()
+	defer cs.tasksMu.Unlock()
+	previous, seen := cs.lastNotified[taskID]
+	cs.lastNotified[taskID] = status
+	if status == TaskStatusFailed && seen && previous == TaskStatusFailed {
+		return false
+	}
+	return true
+}
+
+// cronRunTimeout 推导单次 cron 执行的超时上限。
+// 若任务显式配置了 Timeout 则直接使用；否则取调度周期的一半，并夹在
+// [cronMinRunTimeout, 调度器默认 TaskTimeout] 之间。这样"每 5 分钟一次"的任务
+// 不会用 20 分钟超时去跑，避免每次 tick 都撞上上一轮仍在运行。
+func (cs *CronScheduler) cronRunTimeout(task *ScheduledTask) time.Duration {
+	if task.Timeout > 0 {
+		return task.Timeout
+	}
+	limit := time.Duration(0)
+	if cs.taskScheduler != nil {
+		limit = cs.taskScheduler.cfg.TaskTimeout
+	}
+	schedule, err := cs.parser.Parse(task.CronExpr)
+	if err != nil {
+		return limit
+	}
+	now := time.Now()
+	first := schedule.Next(now)
+	second := schedule.Next(first)
+	interval := second.Sub(first)
+	if interval <= 0 {
+		return limit
+	}
+	derived := interval / 2
+	if derived < cronMinRunTimeout {
+		derived = cronMinRunTimeout
+	}
+	if limit > 0 && derived > limit {
+		derived = limit
+	}
+	return derived
+}
+
+// cronMinRunTimeout 是 cron 单次执行超时的下限，避免高频任务被压到无法完成。
+const cronMinRunTimeout = 2 * time.Minute
 
 // updateTaskStatus 更新定时任务状态
 func (cs *CronScheduler) updateTaskStatus(taskID string, status TaskStatus, result string) {

@@ -191,6 +191,113 @@ func idleEvent(t *testing.T) *sdk.EventListResponse {
 	return event
 }
 
+func TestResultOnlyKeepsPermissionAndFinalAnswer(t *testing.T) {
+	var chunks []string
+	h := NewStreamingSessionHandlerWithModel("ses_claim", func(chunk string) error {
+		chunks = append(chunks, chunk)
+		return nil
+	}, nil, nil, nil, nil, false, false, nil, MessagePayload{ResultOnly: true})
+	dispatch := func(event *sdk.EventListResponse) {
+		t.Helper()
+		if err := h.HandleEvent(context.Background(), event); err != nil {
+			t.Fatal(err)
+		}
+	}
+	raw := func(data string) *sdk.EventListResponse {
+		t.Helper()
+		var event sdk.EventListResponse
+		if err := json.Unmarshal([]byte(data), &event); err != nil {
+			t.Fatal(err)
+		}
+		return &event
+	}
+	dispatch(deltaEvent(t, "msg_tool", "part_text", "text", "I will inspect the files."))
+	dispatch(raw(`{"type":"permission.asked","properties":{"id":"per_test","sessionID":"ses_claim","permission":"external_directory","patterns":["/tmp/*"]}}`))
+	if len(chunks) != 1 || !strings.HasPrefix(chunks[0], QuestionSignalPrefix) || !strings.Contains(chunks[0], "/tmp/*") {
+		t.Fatalf("expected immediate permission prompt, got %q", chunks)
+	}
+	dispatch(raw(`{"type":"message.part.updated","properties":{"part":{"id":"part_step","sessionID":"ses_claim","messageID":"msg_tool","type":"step-finish","reason":"tool-calls"}}}`))
+	dispatch(deltaEvent(t, "msg_final", "part_final", "text", "Finished."))
+	if len(chunks) != 1 || h.GetLastContent() != "" {
+		t.Fatalf("result was exposed before completion: %q", chunks)
+	}
+	dispatch(idleEvent(t))
+	if len(chunks) != 3 || chunks[1] != "Finished." || chunks[2] != FlushSignal {
+		t.Fatalf("expected only permission, final answer and flush, got %q", chunks)
+	}
+}
+
+// TestResultOnlySuppressedKeepsTodo pins the split between process noise and
+// the user's task checklist: results-only mode must drop thinking/tool/step and
+// the wait hint, but keep todo progress.
+func TestResultOnlySuppressedKeepsTodo(t *testing.T) {
+	for _, chunk := range []string{
+		ThinkingSignalPrefix + "reasoning",
+		ToolSignalPrefix + "read file",
+		StepSignalPrefix + "步骤开始",
+		WaitHintSignalPrefix + "⏳ 正在处理中",
+	} {
+		if !resultOnlySuppressed(chunk) {
+			t.Errorf("resultOnlySuppressed(%q) = false, want true", chunk)
+		}
+	}
+	for _, chunk := range []string{
+		TodoSignalPrefix + "📋 任务进度更新",
+		QuestionSignalPrefix + "允许执行吗？",
+		"final answer",
+	} {
+		if resultOnlySuppressed(chunk) {
+			t.Errorf("resultOnlySuppressed(%q) = true, want false", chunk)
+		}
+	}
+}
+
+// TestClaimedSessionForwardsTodoProgress verifies a claimed (TUI mirror)
+// session still pushes todo progress to the chat, as its own message rather
+// than merged into the answer text.
+//
+// In results-only mode the answer text is buffered until the turn ends, so the
+// todo summary is expected to arrive first and the final answer afterwards.
+func TestClaimedSessionForwardsTodoProgress(t *testing.T) {
+	rec := &claimDeliveryRecorder{}
+	_, handler := claimedHandlerFor(t, rec)
+
+	handler.client.messageRoles.Store("msg_a", "assistant")
+	if err := handler.HandleEvent(context.Background(), deltaEvent(t, "msg_a", "part_a", "text", "working on it")); err != nil {
+		t.Fatalf("HandleEvent returned error: %v", err)
+	}
+
+	todoEvent := &sdk.EventListResponse{}
+	raw := `{"type":"todo.updated","properties":{"sessionID":"ses_claim","todos":[` +
+		`{"id":"1","content":"inspect logs","status":"completed","priority":"high"},` +
+		`{"id":"2","content":"patch queue","status":"in_progress","priority":"medium"}]}}`
+	if err := json.Unmarshal([]byte(raw), todoEvent); err != nil {
+		t.Fatalf("could not build todo event: %v", err)
+	}
+	if err := handler.HandleEvent(context.Background(), todoEvent); err != nil {
+		t.Fatalf("HandleEvent(todo.updated) returned error: %v", err)
+	}
+
+	got := rec.all()
+	if len(got) != 1 {
+		t.Fatalf("delivered %#v, want only the todo summary before the turn ends", got)
+	}
+	if !strings.Contains(got[0], "任务进度更新") || !strings.Contains(got[0], "inspect logs") || !strings.Contains(got[0], "patch queue") {
+		t.Fatalf("todo summary not delivered: %q", got[0])
+	}
+	if strings.Contains(got[0], TodoSignalPrefix) {
+		t.Fatalf("todo signal prefix leaked into the chat: %q", got[0])
+	}
+
+	if err := handler.HandleEvent(context.Background(), idleEvent(t)); err != nil {
+		t.Fatalf("HandleEvent(session.idle) returned error: %v", err)
+	}
+	got = rec.all()
+	if len(got) != 2 || got[1] != "working on it" {
+		t.Fatalf("delivered %#v, want the todo summary then the final answer", got)
+	}
+}
+
 // TestClaimedSessionIgnoresUserPromptAsTurnStart pins the role check in
 // beginLongLivedTurnLocked: a user message arriving after a turn completed must
 // not be mistaken for a new turn, or the handler would reset mid-answer and the

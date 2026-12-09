@@ -33,6 +33,18 @@ func (c *Client) isCronSession(sessionID, title string) bool {
 	return isCronSessionTitle(title) || (checker != nil && checker(sessionID))
 }
 
+// isCronPayload 判断一次请求是否来自定时任务。定时任务的重试由调度器统一
+// 负责（带退避、重试前 abort 会话），客户端内层不应再叠加一层重试。
+func isCronPayload(payload MessagePayload) bool {
+	if strings.HasPrefix(payload.ThreadID, CronThreadPrefix) {
+		return true
+	}
+	if payload.Metadata != nil && payload.Metadata["scheduled_task_id"] != "" {
+		return true
+	}
+	return false
+}
+
 func (c *Client) selectableSession(session UserSession) (UserSession, error) {
 	if c.isCronSession(session.ID, session.Title) {
 		return UserSession{}, fmt.Errorf("opencode: cron session %s cannot become the current chat session", session.ID)
