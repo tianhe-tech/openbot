@@ -42,6 +42,15 @@ import (
 	"github.com/user/opencode-gateway/internal/uibrpc"
 )
 
+const (
+	// cronQuestionExtractAttempts 是 cron 会话解析 question/permission 事件的最大尝试次数。
+	cronQuestionExtractAttempts = 3
+	// cronQuestionExtractRetryDelay 是两次解析尝试之间的间隔。
+	cronQuestionExtractRetryDelay = 500 * time.Millisecond
+	// cronAbortTimeout 是 cron 会话 abort 的独立超时，避免被已取消的父 context 拖住。
+	cronAbortTimeout = 10 * time.Second
+)
+
 func main() {
 	configPath := flag.String("config", "", "path to JSON config file")
 	logLevelFlag := flag.String("log-level", "", "log level: debug|info|warn|error")
@@ -366,18 +375,19 @@ func main() {
 	// ========== Skill autogen (optional) ==========
 	if cfg.SkillAutogen.Enabled && memDB != nil {
 		skillCfg := skillgen.Config{
-			Enabled:             true,
-			DraftModel:          cfg.SkillAutogen.DraftModel,
-			AlternateModels:     cfg.SkillAutogen.AlternateModels,
-			Epsilon:             cfg.SkillAutogen.Epsilon,
-			ModelSelfSelect:     cfg.SkillAutogen.ModelSelfSelect,
-			MaxPerDay:           cfg.SkillAutogen.MaxPerDay,
-			OnHandoff:           cfg.SkillAutogen.OnHandoff,
-			OnLongSession:       cfg.SkillAutogen.OnLongSession,
-			LongSessionMinTurns: cfg.SkillAutogen.LongSessionMinTurns,
-			CandidateDir:        cfg.SkillAutogen.CandidateDir,
-			InstallDir:          cfg.SkillAutogen.InstallDir,
-			ReferenceSkillPath:  cfg.SkillAutogen.ReferenceSkillPath,
+			Enabled:                true,
+			DraftModel:             cfg.SkillAutogen.DraftModel,
+			AlternateModels:        cfg.SkillAutogen.AlternateModels,
+			Epsilon:                cfg.SkillAutogen.Epsilon,
+			ModelSelfSelect:        cfg.SkillAutogen.ModelSelfSelect,
+			MaxPerDay:              cfg.SkillAutogen.MaxPerDay,
+			MaxDraftAttemptsPerDay: cfg.SkillAutogen.MaxDraftAttemptsPerDay,
+			OnHandoff:              cfg.SkillAutogen.OnHandoff,
+			OnLongSession:          cfg.SkillAutogen.OnLongSession,
+			LongSessionMinTurns:    cfg.SkillAutogen.LongSessionMinTurns,
+			CandidateDir:           cfg.SkillAutogen.CandidateDir,
+			InstallDir:             cfg.SkillAutogen.InstallDir,
+			ReferenceSkillPath:     cfg.SkillAutogen.ReferenceSkillPath,
 			ResolveRecipient: func(channel string) (string, bool) {
 				adapter, ok := adapterRegistry.Get(channel)
 				if !ok {
@@ -510,13 +520,25 @@ func main() {
 
 	// ========== Create Task Scheduler ==========
 	schedulerCfg := scheduler.DefaultTaskSchedulerConfig()
+	cronStoragePath := filepath.Join(cfg.OpenCodeDirectory, "cron", "cron_tasks.json")
+	schedulerCfg.CronNotifications = scheduler.CronNotificationConfig{
+		Enabled:     cfg.CronNotifications.QuietHoursEnabled,
+		Start:       cfg.CronNotifications.QuietHoursStart,
+		End:         cfg.CronNotifications.QuietHoursEnd,
+		Timezone:    cfg.CronNotifications.Timezone,
+		StoragePath: filepath.Join(cfg.OpenCodeDirectory, "cron", "cron_notifications.json"),
+	}
 	taskScheduler := scheduler.NewTaskScheduler(ocClient, schedulerCfg)
 	cronScheduler := scheduler.NewCronScheduler(taskScheduler)
 
 	// Set cron task storage path for persistence
-	cronStoragePath := filepath.Join(cfg.OpenCodeDirectory, "cron", "cron_tasks.json")
 	cronScheduler.SetStoragePath(cronStoragePath)
 	log.Printf("main: cron tasks will be persisted to %s", cronStoragePath)
+	log.Printf("main: cron notification quiet hours enabled=%t, window=%s-%s %s",
+		cfg.CronNotifications.QuietHoursEnabled,
+		cfg.CronNotifications.QuietHoursStart,
+		cfg.CronNotifications.QuietHoursEnd,
+		cfg.CronNotifications.Timezone)
 
 	webhookHandler := scheduler.NewWebhookHandler(taskScheduler, cronScheduler)
 
@@ -835,6 +857,11 @@ func main() {
 		if isCronSession && (eventType == "permission.asked" || eventType == "question.asked") {
 			return handleCronPermission(ctx, ocClient, event, sessionID, eventType)
 		}
+		if isCronSession && taskScheduler.CronNotificationQuietAt(time.Now()) {
+			log.Printf("opencode cron: suppressing live event %s for session %s during quiet hours",
+				eventType, sessionID[:min(8, len(sessionID))])
+			return nil
+		}
 
 		// Extract content from event based on type
 		content, err := extractContentFromEvent(event)
@@ -874,6 +901,7 @@ func main() {
 	taskScheduler.RegisterAdapter("dingtalk", dingtalkHandler)
 	taskScheduler.RegisterAdapter("feishu", feishuHandler)
 	taskScheduler.RegisterAdapter("wecom", wecomHandler)
+	taskScheduler.RegisterAdapter("wechat", wechatHandler)
 
 	// Start task scheduler
 	if err := taskScheduler.Start(); err != nil {
@@ -1294,143 +1322,38 @@ func extractQuestionFromEventJSON(jsonData string) (*opencode.Question, string) 
 		return nil, ""
 	}
 
-	if wrapper.Type == "permission.asked" {
-		return extractPermissionQuestionJSON(jsonData)
-	} else if wrapper.Type == "question.asked" {
-		return extractNormalQuestionJSON(jsonData)
+	switch wrapper.Type {
+	case "permission.asked":
+		return opencode.ExtractPermissionQuestion(jsonData)
+	case "question.asked":
+		return opencode.ExtractNormalQuestion(jsonData)
 	}
 
 	return nil, ""
 }
 
-// extractPermissionQuestionJSON 提取权限问题
-func extractPermissionQuestionJSON(jsonData string) (*opencode.Question, string) {
-	type PermissionProps struct {
-		ID         string   `json:"id"`
-		SessionID  string   `json:"sessionID"`
-		Permission string   `json:"permission"`
-		Patterns   []string `json:"patterns"`
-		Metadata   struct {
-			Filepath  string `json:"filepath"`
-			ParentDir string `json:"parentDir"`
-		} `json:"metadata"`
+// cronAutoAnswer 为定时任务构造自动应答内容。
+// 权限请求一律"允许"；普通问题按子问题逐个选择第一个选项，
+// 多问题用分号分隔（与 answerNormalQuestion 的 "1;2,3;1" 协议一致）。
+func cronAutoAnswer(q *opencode.Question) string {
+	if q.IsPermission {
+		return "允许"
 	}
-
-	var wrapper struct {
-		Properties PermissionProps `json:"properties"`
-	}
-	if err := json.Unmarshal([]byte(jsonData), &wrapper); err != nil {
-		return nil, ""
-	}
-
-	props := wrapper.Properties
-	if props.ID == "" {
-		return nil, ""
-	}
-
-	var permDesc string
-	switch props.Permission {
-	case "external_directory":
-		permDesc = "访问外部目录"
-	case "write_file":
-		permDesc = "写入文件"
-	case "execute_command":
-		permDesc = "执行命令"
-	case "network_access":
-		permDesc = "网络访问"
-	default:
-		permDesc = props.Permission
-	}
-
-	var details string
-	if len(props.Patterns) > 0 {
-		details = "路径: " + strings.Join(props.Patterns, ", ")
-	}
-	if props.Metadata.Filepath != "" {
-		if details != "" {
-			details += "\\n"
+	if len(q.Questions) > 0 {
+		parts := make([]string, 0, len(q.Questions))
+		for _, item := range q.Questions {
+			if len(item.Options) == 0 {
+				// 该子问题没有可选项，无法自动作答
+				return ""
+			}
+			parts = append(parts, "1")
 		}
-		details += "文件: " + props.Metadata.Filepath
+		return strings.Join(parts, ";")
 	}
-
-	msg := fmt.Sprintf("🔐 OpenCode 请求权限：\\n\\n"+
-		"【%s】\\n\\n%s\\n\\n"+
-		"请回复：\\n"+
-		"• 允许 - 本次允许\\n"+
-		"• 拒绝 - 拒绝此请求\\n"+
-		"• 始终允许 - 以后都允许",
-		permDesc, details)
-
-	return &opencode.Question{
-		ID:           props.ID,
-		SessionID:    props.SessionID,
-		Text:         fmt.Sprintf("%s\\n%s", permDesc, details),
-		Options:      []string{"允许", "拒绝", "始终允许"},
-		IsPermission: true,
-		Directory:    props.Metadata.ParentDir,
-	}, msg
-}
-
-// extractNormalQuestionJSON 提取普通问题
-func extractNormalQuestionJSON(jsonData string) (*opencode.Question, string) {
-	type jsonOptionItem struct {
-		Label       string `json:"label"`
-		Description string `json:"description"`
+	if len(q.Options) > 0 {
+		return q.Options[0]
 	}
-
-	type jsonQuestionItem struct {
-		Header   string           `json:"header"`
-		Question string           `json:"question"`
-		Multiple bool             `json:"multiple"`
-		Options  []jsonOptionItem `json:"options"`
-	}
-
-	type QuestionProps struct {
-		ID        string             `json:"id"`
-		SessionID string             `json:"sessionID"`
-		Questions []jsonQuestionItem `json:"questions"`
-		Question  string             `json:"question"`
-		Text      string             `json:"text"`
-		Options   []string           `json:"options"`
-	}
-
-	var wrapper struct {
-		Properties QuestionProps `json:"properties"`
-	}
-	if err := json.Unmarshal([]byte(jsonData), &wrapper); err != nil {
-		return nil, ""
-	}
-
-	props := wrapper.Properties
-	questionText := props.Question
-	if questionText == "" {
-		questionText = props.Text
-	}
-
-	if questionText == "" {
-		return nil, ""
-	}
-
-	var msgBuilder strings.Builder
-	msgBuilder.WriteString("❓ OpenCode 需要您的选择：\\n\\n")
-	msgBuilder.WriteString(questionText)
-
-	if len(props.Options) > 0 {
-		msgBuilder.WriteString("\\n请选择：\\n")
-		for i, opt := range props.Options {
-			msgBuilder.WriteString(fmt.Sprintf("%d. %s\\n", i+1, opt))
-		}
-		msgBuilder.WriteString("\\n直接回复选项序号（如 `1`）或选项名称")
-	} else {
-		msgBuilder.WriteString("\\n回复 `yes` 确认，或 `no` 取消")
-	}
-
-	return &opencode.Question{
-		ID:        props.ID,
-		SessionID: props.SessionID,
-		Text:      questionText,
-		Options:   props.Options,
-	}, msgBuilder.String()
+	return "yes"
 }
 
 // handleCronPermission 处理定时任务session的权限请求（自动审批）
@@ -1440,41 +1363,71 @@ func handleCronPermission(ctx context.Context, ocClient *opencode.Client, event 
 		return nil
 	}
 
-	log.Printf("opencode cron: auto-handling %s for cron session %s", eventType, sessionID[:min(8, len(sessionID))])
+	shortID := sessionID[:min(8, len(sessionID))]
+	log.Printf("opencode cron: auto-handling %s for cron session %s", eventType, shortID)
 
-	// 提取问题/权限信息
+	// 提取问题/权限信息。解析失败时不能静默放弃：服务端会一直等待应答，
+	// 会话保持 busy 直到任务超时。这里记录原始事件、有界重试，最终 abort 释放会话。
 	question, _ := extractQuestionFromEventJSON(jsonData)
 	if question == nil {
-		log.Printf("opencode cron: could not extract question from %s event for session %s", eventType, sessionID[:min(8, len(sessionID))])
-		return nil
+		for attempt := 1; attempt <= cronQuestionExtractAttempts && question == nil; attempt++ {
+			log.Printf("opencode cron: could not extract question from %s event for session %s (attempt %d/%d), raw=%s",
+				eventType, shortID, attempt, cronQuestionExtractAttempts, truncateForLog(jsonData, 2048))
+			if attempt == cronQuestionExtractAttempts {
+				break
+			}
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(cronQuestionExtractRetryDelay):
+			}
+			question, _ = extractQuestionFromEventJSON(jsonData)
+		}
+		if question == nil {
+			abortCtx, cancel := context.WithTimeout(context.Background(), cronAbortTimeout)
+			defer cancel()
+			if err := ocClient.AbortSession(abortCtx, sessionID); err != nil {
+				log.Printf("opencode cron: abort session %s after unparseable %s failed: %v", shortID, eventType, err)
+			} else {
+				log.Printf("opencode cron: aborted session %s after unparseable %s event", shortID, eventType)
+			}
+			return fmt.Errorf("opencode cron: unparseable %s event for session %s", eventType, shortID)
+		}
 	}
 
 	// 存储问题以便 AnswerQuestion 能找到
 	ocClient.StorePendingQuestion(question)
 
-	// 自动审批：权限请求选择"允许"，普通问题选择第一个选项
-	var answer string
-	if question.IsPermission {
-		answer = "允许"
-		log.Printf("opencode cron: auto-approving permission %s for cron session %s", question.ID, sessionID[:min(8, len(sessionID))])
-	} else if len(question.Options) > 0 {
-		answer = question.Options[0]
-		log.Printf("opencode cron: auto-selecting first option '%s' for question %s in cron session %s",
-			answer, question.ID, sessionID[:min(8, len(sessionID))])
-	} else {
-		answer = "yes"
-		log.Printf("opencode cron: auto-answering 'yes' for question %s in cron session %s",
-			question.ID, sessionID[:min(8, len(sessionID))])
+	answer := cronAutoAnswer(question)
+	if answer == "" {
+		log.Printf("opencode cron: question %s in session %s has no selectable option, aborting session",
+			question.ID, shortID)
+		abortCtx, cancel := context.WithTimeout(context.Background(), cronAbortTimeout)
+		defer cancel()
+		if err := ocClient.AbortSession(abortCtx, sessionID); err != nil {
+			log.Printf("opencode cron: abort session %s failed: %v", shortID, err)
+		}
+		return fmt.Errorf("opencode cron: question %s has no selectable option", question.ID)
 	}
 
+	log.Printf("opencode cron: auto-answering %s (id=%s, permission=%t, questions=%d, options=%d) with %q in cron session %s",
+		eventType, question.ID, question.IsPermission, len(question.Questions), len(question.Options), answer, shortID)
+
 	if err := ocClient.AnswerQuestion(ctx, question.ID, answer); err != nil {
-		log.Printf("opencode cron: failed to auto-answer %s for session %s: %v",
-			eventType, sessionID[:min(8, len(sessionID))], err)
+		log.Printf("opencode cron: failed to auto-answer %s for session %s: %v", eventType, shortID, err)
 		return err
 	}
 
-	log.Printf("opencode cron: successfully auto-answered %s for cron session %s", eventType, sessionID[:min(8, len(sessionID))])
+	log.Printf("opencode cron: successfully auto-answered %s for cron session %s", eventType, shortID)
 	return nil
+}
+
+// truncateForLog 截断过长的日志内容，避免单条日志过大。
+func truncateForLog(s string, limit int) string {
+	if len(s) <= limit {
+		return s
+	}
+	return s[:limit] + "...(truncated)"
 }
 
 // ========== MCP memory tool auto-registration ==========

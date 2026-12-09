@@ -59,6 +59,19 @@ type Config struct {
 	// breaker opens and selectModelOverride skips it until a half-open probe
 	// succeeds. Enabled by default.
 	CircuitBreaker CircuitBreakerConfig
+
+	// CronNotifications delays completed scheduled-task results during a
+	// configured quiet period. Pending results are persisted under cron/.
+	CronNotifications CronNotificationConfig
+}
+
+// CronNotificationConfig is the env-driven quiet-hours configuration for
+// scheduled-task results.
+type CronNotificationConfig struct {
+	QuietHoursEnabled bool
+	QuietHoursStart   string
+	QuietHoursEnd     string
+	Timezone          string
 }
 
 // CircuitBreakerConfig is the env-driven sub-config for the opencode client
@@ -80,22 +93,23 @@ type CircuitBreakerConfig struct {
 
 // SkillAutogenConfig is the env-driven sub-config for internal/skillgen.
 type SkillAutogenConfig struct {
-	Enabled             bool
-	DraftModel          string
-	AlternateModels     []string
-	Epsilon             float64
-	ModelSelfSelect     bool
-	MaxPerDay           int
-	OnHandoff           bool
-	OnLongSession       bool
-	LongSessionMinTurns int
-	CandidateDir        string
-	InstallDir          string
-	ApprovalRequired    bool
-	MinConfidence       float64
-	MinToolCalls        int
-	QueueCapacity       int
-	ReferenceSkillPath  string
+	Enabled                bool
+	DraftModel             string
+	AlternateModels        []string
+	Epsilon                float64
+	ModelSelfSelect        bool
+	MaxPerDay              int
+	MaxDraftAttemptsPerDay int
+	OnHandoff              bool
+	OnLongSession          bool
+	LongSessionMinTurns    int
+	CandidateDir           string
+	InstallDir             string
+	ApprovalRequired       bool
+	MinConfidence          float64
+	MinToolCalls           int
+	QueueCapacity          int
+	ReferenceSkillPath     string
 	// PerModelTimeout is the drafting timeout budget for EACH model in the
 	// fallback chain (default 8m). Shared budgets left later models with
 	// only the leftover time, guaranteeing their failure.
@@ -299,25 +313,26 @@ func Load() (Config, error) {
 			AliyunNLSAppKey: os.Getenv("ALIYUN_NLS_APPKEY"),
 		},
 		SkillAutogen: SkillAutogenConfig{
-			Enabled:             getBool("SKILLGEN_ENABLED", false),
-			DraftModel:          strings.TrimSpace(os.Getenv("SKILLGEN_DRAFT_MODEL")),
-			AlternateModels:     splitAndTrim(os.Getenv("SKILLGEN_ALTERNATE_MODELS")),
-			Epsilon:             getFloat("SKILLGEN_EPSILON", 0.15),
-			ModelSelfSelect:     getBool("SKILLGEN_MODEL_SELF_SELECT", true),
-			MaxPerDay:           getInt("SKILLGEN_MAX_PER_DAY", 5),
-			OnHandoff:           getBool("SKILLGEN_ON_HANDOFF", true),
-			OnLongSession:       getBool("SKILLGEN_ON_LONG_SESSION", true),
-			LongSessionMinTurns: getInt("SKILLGEN_LONG_SESSION_MIN_TURNS", 8),
-			MinToolCalls:        getInt("SKILLGEN_MIN_TOOL_CALLS", 3),
-			CandidateDir:        getEnv("SKILLGEN_CANDIDATE_DIR", "skills-candidates"),
-			InstallDir:          getEnv("SKILLGEN_INSTALL_DIR", "skills"),
-			ApprovalRequired:    getBool("SKILLGEN_APPROVAL_REQUIRED", true),
-			MinConfidence:       getFloat("SKILLGEN_MIN_CONFIDENCE", 0.4),
-			QueueCapacity:       getInt("SKILLGEN_QUEUE_CAPACITY", 128),
-			ReferenceSkillPath:  getEnv("SKILLGEN_REFERENCE_SKILL", "skills/skill-creator/SKILL.md"),
-			PerModelTimeout:     getDuration("SKILLGEN_PER_MODEL_TIMEOUT", 8*time.Minute),
-			MaxConsecutiveFails: getInt("SKILLGEN_MAX_CONSECUTIVE_FAILS", 2),
-			Cooldown:            getDuration("SKILLGEN_MODEL_COOLDOWN", 30*time.Minute),
+			Enabled:                getBool("SKILLGEN_ENABLED", false),
+			DraftModel:             strings.TrimSpace(os.Getenv("SKILLGEN_DRAFT_MODEL")),
+			AlternateModels:        splitAndTrim(os.Getenv("SKILLGEN_ALTERNATE_MODELS")),
+			Epsilon:                getFloat("SKILLGEN_EPSILON", 0.15),
+			ModelSelfSelect:        getBool("SKILLGEN_MODEL_SELF_SELECT", true),
+			MaxPerDay:              getInt("SKILLGEN_MAX_PER_DAY", 5),
+			MaxDraftAttemptsPerDay: getInt("SKILLGEN_MAX_DRAFT_ATTEMPTS_PER_DAY", 10),
+			OnHandoff:              getBool("SKILLGEN_ON_HANDOFF", true),
+			OnLongSession:          getBool("SKILLGEN_ON_LONG_SESSION", true),
+			LongSessionMinTurns:    getInt("SKILLGEN_LONG_SESSION_MIN_TURNS", 8),
+			MinToolCalls:           getInt("SKILLGEN_MIN_TOOL_CALLS", 3),
+			CandidateDir:           getEnv("SKILLGEN_CANDIDATE_DIR", "skills-candidates"),
+			InstallDir:             getEnv("SKILLGEN_INSTALL_DIR", "skills"),
+			ApprovalRequired:       getBool("SKILLGEN_APPROVAL_REQUIRED", true),
+			MinConfidence:          getFloat("SKILLGEN_MIN_CONFIDENCE", 0.4),
+			QueueCapacity:          getInt("SKILLGEN_QUEUE_CAPACITY", 128),
+			ReferenceSkillPath:     getEnv("SKILLGEN_REFERENCE_SKILL", "skills/skill-creator/SKILL.md"),
+			PerModelTimeout:        getDuration("SKILLGEN_PER_MODEL_TIMEOUT", 8*time.Minute),
+			MaxConsecutiveFails:    getInt("SKILLGEN_MAX_CONSECUTIVE_FAILS", 2),
+			Cooldown:               getDuration("SKILLGEN_MODEL_COOLDOWN", 30*time.Minute),
 		},
 		RetryQueue: RetryQueueConfig{
 			Enabled:    getBool("RETRY_QUEUE_ENABLED", false),
@@ -332,6 +347,12 @@ func Load() (Config, error) {
 			MaxCooldown:      getDuration("OPENCODE_CB_MAX_COOLDOWN_SECONDS", 30*time.Minute),
 			TripKeywords: splitAndTrim(getEnv("OPENCODE_CB_TRIP_KEYWORDS",
 				"No available client,No available channel,Insufficient Balance,provider unavailable,Access denied,Arrearage,Model not found")),
+		},
+		CronNotifications: CronNotificationConfig{
+			QuietHoursEnabled: getBool("CRON_NOTIFY_QUIET_HOURS_ENABLED", false),
+			QuietHoursStart:   getEnv("CRON_NOTIFY_QUIET_HOURS_START", "22:00"),
+			QuietHoursEnd:     getEnv("CRON_NOTIFY_QUIET_HOURS_END", "08:00"),
+			Timezone:          getEnv("CRON_NOTIFY_TIMEZONE", "Asia/Shanghai"),
 		},
 	}
 

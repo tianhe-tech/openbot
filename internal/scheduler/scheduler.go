@@ -17,18 +17,38 @@ type TaskSchedulerConfig struct {
 	SessionPoolSize    int           // Session池大小
 	TaskTimeout        time.Duration // 任务超时时间
 	CleanupInterval    time.Duration // 清理间隔
+	// CronBusyWaitTimeout 是 cron 任务提交前等待服务端会话回到 idle 的最长时间。
+	CronBusyWaitTimeout time.Duration
+	// RetryBackoffBase 是重试退避的基准时长（第 n 次重试等待 base*3^(n-1)，上限 2 分钟）。
+	RetryBackoffBase time.Duration
+	// RetryIdleWaitTimeout 是重试前 abort 后等待会话回到 idle 的最长时间。
+	RetryIdleWaitTimeout time.Duration
+	// CronNotifications 控制定时任务结果通知。免打扰期间的结果会持久化，
+	// 等窗口结束后再通过原 adapter 投递。
+	CronNotifications CronNotificationConfig
 }
 
 // DefaultTaskSchedulerConfig 默认配置
 func DefaultTaskSchedulerConfig() TaskSchedulerConfig {
 	return TaskSchedulerConfig{
-		MaxConcurrentTasks: 10,
-		MaxQueueSize:       1000,
-		SessionPoolSize:    20,
-		TaskTimeout:        30 * time.Minute,
-		CleanupInterval:    1 * time.Hour,
+		MaxConcurrentTasks:   10,
+		MaxQueueSize:         1000,
+		SessionPoolSize:      20,
+		TaskTimeout:          30 * time.Minute,
+		CleanupInterval:      1 * time.Hour,
+		CronBusyWaitTimeout:  2 * time.Minute,
+		RetryBackoffBase:     5 * time.Second,
+		RetryIdleWaitTimeout: 30 * time.Second,
+		CronNotifications: CronNotificationConfig{
+			Start:    "22:00",
+			End:      "08:00",
+			Timezone: "Asia/Shanghai",
+		},
 	}
 }
+
+// maxRetryBackoff 是重试退避的上限。
+const maxRetryBackoff = 2 * time.Minute
 
 // CronSessionInfo 存储定时任务session的相关信息
 type CronSessionInfo struct {
@@ -59,6 +79,8 @@ type TaskScheduler struct {
 	adapters       map[string]AdapterSender // adapterType -> sender
 	adaptersMu     sync.RWMutex
 	cronSessions   sync.Map // map[sessionID]*CronSessionInfo 定时任务session映射
+	notifications  *notificationDispatcher
+	notifyInitErr  error
 }
 
 // AdapterSender 定义adapter发送消息的接口
@@ -75,6 +97,7 @@ type SessionRegistrar interface {
 // NewTaskScheduler 创建任务调度器
 func NewTaskScheduler(client *opencode.Client, cfg TaskSchedulerConfig) *TaskScheduler {
 	ctx, cancel := context.WithCancel(context.Background())
+	notifications, notifyInitErr := newNotificationDispatcher(cfg.CronNotifications)
 
 	return &TaskScheduler{
 		cfg:            cfg,
@@ -87,6 +110,8 @@ func NewTaskScheduler(client *opencode.Client, cfg TaskSchedulerConfig) *TaskSch
 		adapters:       make(map[string]AdapterSender),
 		ctx:            ctx,
 		cancel:         cancel,
+		notifications:  notifications,
+		notifyInitErr:  notifyInitErr,
 	}
 }
 
@@ -100,6 +125,13 @@ func (s *TaskScheduler) RegisterAdapter(adapterType string, sender AdapterSender
 
 // Start 启动任务调度器
 func (s *TaskScheduler) Start() error {
+	if s.notifyInitErr != nil {
+		return fmt.Errorf("configure cron notifications: %w", s.notifyInitErr)
+	}
+	if err := s.notifications.load(); err != nil {
+		return fmt.Errorf("load pending cron notifications: %w", err)
+	}
+
 	log.Printf("scheduler: starting task scheduler (max concurrent: %d, queue size: %d)",
 		s.cfg.MaxConcurrentTasks, s.cfg.MaxQueueSize)
 
@@ -112,6 +144,10 @@ func (s *TaskScheduler) Start() error {
 	// 启动清理协程
 	s.wg.Add(1)
 	go s.cleanupWorker()
+
+	// 启动定时任务结果通知队列。
+	s.wg.Add(1)
+	go s.notificationWorker()
 
 	log.Println("scheduler: task scheduler started")
 	return nil
@@ -204,8 +240,21 @@ func (s *TaskScheduler) executeTask(workerID int, task *Task) {
 
 	log.Printf("scheduler: worker %d executing task %s (type: %s)", workerID, task.ID, task.Type)
 
+	// cron 任务的 Timeout 是"整轮执行"的预算（含所有重试）。否则 4 次尝试
+	// 各拿一份超时，总耗时远超调度周期，下一轮 tick 必然撞上 inFlight 被跳过。
+	budgetCtx := s.ctx
+	if task.Type == TaskTypeCron && task.Timeout > 0 {
+		var budgetCancel context.CancelFunc
+		budgetCtx, budgetCancel = context.WithTimeout(s.ctx, task.Timeout)
+		defer budgetCancel()
+	}
+
 	for {
-		ctx, cancel := context.WithTimeout(s.ctx, s.cfg.TaskTimeout)
+		timeout := s.cfg.TaskTimeout
+		if task.Timeout > 0 {
+			timeout = task.Timeout
+		}
+		ctx, cancel := context.WithTimeout(budgetCtx, timeout)
 		var result *TaskResult
 		err := ctx.Err()
 		if err == nil {
@@ -239,14 +288,153 @@ func (s *TaskScheduler) executeTask(workerID int, task *Task) {
 			task.Status = TaskStatusCanceled
 			break
 		}
-		if !task.CanRetry() {
+		if budgetCtx.Err() != nil {
+			// 整轮预算已耗尽，再重试只会立刻拿到已过期的 context。
 			task.Status = TaskStatusFailed
+			log.Printf("scheduler: task %s exhausted its %v run budget, not retrying", task.ID, task.Timeout)
+			s.releaseSessionOnTerminalFailure(task)
 			break
 		}
+		if !task.CanRetry() {
+			task.Status = TaskStatusFailed
+			// 终态失败同样要释放服务端会话，否则下一轮 cron tick 会撞上 busy。
+			s.releaseSessionOnTerminalFailure(task)
+			break
+		}
+		// 重试前先释放服务端会话：超时/失败时客户端 context 已结束，但服务端
+		// 可能仍在跑（或卡在等待用户确认），不 abort 会让后续重试全部撞上 busy。
+		s.releaseSessionBeforeRetry(task)
 		task.IncrementRetry()
-		log.Printf("scheduler: retrying task %s (attempt %d/%d)", task.ID, task.RetryCount, task.MaxRetries)
+		delay := s.retryBackoff(task.RetryCount)
+		log.Printf("scheduler: retrying task %s (attempt %d/%d) after %v", task.ID, task.RetryCount, task.MaxRetries, delay)
+		select {
+		case <-s.ctx.Done():
+			task.Status = TaskStatusCanceled
+		case <-budgetCtx.Done():
+			if s.ctx.Err() != nil {
+				task.Status = TaskStatusCanceled
+			} else {
+				task.Status = TaskStatusFailed
+				log.Printf("scheduler: task %s exhausted its %v run budget while backing off", task.ID, task.Timeout)
+				s.releaseSessionOnTerminalFailure(task)
+			}
+		case <-time.After(delay):
+		}
+		if task.Status == TaskStatusCanceled || task.Status == TaskStatusFailed {
+			break
+		}
 	}
 	s.finishTask(task)
+}
+
+// retryBackoff 返回第 n 次重试前的等待时间（默认 5s / 15s / 45s，上限 2 分钟）。
+func (s *TaskScheduler) retryBackoff(retryCount int) time.Duration {
+	base := s.cfg.RetryBackoffBase
+	if base <= 0 {
+		base = 5 * time.Second
+	}
+	if retryCount < 1 {
+		retryCount = 1
+	}
+	delay := base
+	for i := 1; i < retryCount; i++ {
+		delay *= 3
+		if delay >= maxRetryBackoff {
+			return maxRetryBackoff
+		}
+	}
+	return delay
+}
+
+// releaseSessionBeforeRetry 在重试前 abort 服务端会话并等待其回到 idle。
+// 仅对绑定了 session 的 cron 任务生效；其他任务类型保持原有行为。
+func (s *TaskScheduler) releaseSessionBeforeRetry(task *Task) {
+	if task.Type != TaskTypeCron || task.SessionID == "" || s.opencodeClient == nil {
+		return
+	}
+	shortID := task.SessionID[:min(8, len(task.SessionID))]
+	abortCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	if err := s.opencodeClient.AbortSession(abortCtx, task.SessionID); err != nil {
+		log.Printf("scheduler: abort session %s before retry of task %s failed: %v", shortID, task.ID, err)
+	} else {
+		log.Printf("scheduler: aborted session %s before retry of task %s", shortID, task.ID)
+	}
+	cancel()
+	// abort 之后服务端不会再回复这些 prompt；不清掉的话，后续的
+	// pending-question guard 会一直认为会话在等用户输入。
+	if n := s.opencodeClient.ClearPendingQuestionsForSession(task.SessionID); n > 0 {
+		log.Printf("scheduler: cleared %d pending prompt(s) for session %s", n, shortID)
+	}
+
+	waitCtx, waitCancel := context.WithTimeout(context.Background(), s.retryIdleWaitTimeout())
+	defer waitCancel()
+	if !s.waitSessionIdle(waitCtx, task.SessionID, s.retryIdleWaitTimeout()) {
+		log.Printf("scheduler: session %s still busy after abort, retry of task %s may be refused", shortID, task.ID)
+	}
+}
+
+// releaseSessionOnTerminalFailure 在任务终态失败时释放服务端会话。
+// 与重试前的释放不同，这里不等待 idle（任务已经结束，没有后续尝试需要它），
+// 只做 abort + 清理 pending prompt，避免下一轮 cron tick 撞上 busy。
+func (s *TaskScheduler) releaseSessionOnTerminalFailure(task *Task) {
+	if task.Type != TaskTypeCron || task.SessionID == "" || s.opencodeClient == nil {
+		return
+	}
+	shortID := task.SessionID[:min(8, len(task.SessionID))]
+	abortCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	if err := s.opencodeClient.AbortSession(abortCtx, task.SessionID); err != nil {
+		log.Printf("scheduler: abort session %s after terminal failure of task %s failed: %v", shortID, task.ID, err)
+	} else {
+		log.Printf("scheduler: aborted session %s after terminal failure of task %s", shortID, task.ID)
+	}
+	cancel()
+	if n := s.opencodeClient.ClearPendingQuestionsForSession(task.SessionID); n > 0 {
+		log.Printf("scheduler: cleared %d pending prompt(s) for session %s", n, shortID)
+	}
+}
+
+// retryIdleWaitTimeout 返回重试前等待会话 idle 的超时。
+func (s *TaskScheduler) retryIdleWaitTimeout() time.Duration {
+	if s.cfg.RetryIdleWaitTimeout > 0 {
+		return s.cfg.RetryIdleWaitTimeout
+	}
+	return 30 * time.Second
+}
+
+// cronBusyWaitTimeout 返回 cron 任务等待会话 idle 的超时。
+func (s *TaskScheduler) cronBusyWaitTimeout() time.Duration {
+	if s.cfg.CronBusyWaitTimeout > 0 {
+		return s.cfg.CronBusyWaitTimeout
+	}
+	return 2 * time.Minute
+}
+
+// waitSessionIdle 轮询服务端会话状态直到 idle 或超时。
+func (s *TaskScheduler) waitSessionIdle(ctx context.Context, sessionID string, timeout time.Duration) bool {
+	if s.opencodeClient == nil {
+		return true
+	}
+	poll := 500 * time.Millisecond
+	if timeout > 0 && timeout < 4*poll {
+		poll = timeout / 4
+		if poll < 10*time.Millisecond {
+			poll = 10 * time.Millisecond
+		}
+	}
+	deadline := time.Now().Add(timeout)
+	for {
+		if !s.opencodeClient.IsServerSideBusy(ctx, sessionID) {
+			return true
+		}
+		if time.Now().After(deadline) || ctx.Err() != nil {
+			return false
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(poll):
+		}
+	}
 }
 
 func (s *TaskScheduler) finishTask(task *Task) {
@@ -268,7 +456,25 @@ func (s *TaskScheduler) finishTask(task *Task) {
 		shouldSend = hasWebhook
 	}
 
+	if shouldSend && task.ShouldNotify != nil && !task.ShouldNotify(task.Status) {
+		log.Printf("scheduler: suppressing duplicate notification for task %s (status: %s)", task.ID, task.Status)
+		shouldSend = false
+	}
+
 	if shouldSend {
+		if task.Type == TaskTypeCron && s.notifications.shouldDelay(completedAt) {
+			delivery, ok := s.buildResultDelivery(task)
+			if !ok {
+				return
+			}
+			if err := s.notifications.enqueue(task.ID, delivery, completedAt); err != nil {
+				log.Printf("scheduler: failed to queue cron notification for task %s: %v", task.ID, err)
+			} else {
+				log.Printf("scheduler: cron notification for task %s deferred until %s",
+					task.ID, s.notifications.nextAllowedAt(completedAt).Format(time.RFC3339))
+			}
+			return
+		}
 		s.sendResultToAdapter(ctx, task)
 	}
 }
@@ -305,7 +511,15 @@ func (s *TaskScheduler) executeMessageTask(ctx context.Context, task *Task) (*Ta
 			return nil, fmt.Errorf("check cron session status: %w", err)
 		}
 		if state := status[sessionID].Type; state != "" && state != "idle" {
-			return nil, fmt.Errorf("cron session %s is %s; refusing overlapping prompt", sessionID, state)
+			// 上一轮可能仍在服务端运行（例如客户端已超时但服务端未 abort）。
+			// 先等它回到 idle，而不是立刻失败——立刻失败会让重试也全部撞上 busy。
+			log.Printf("scheduler: cron session %s is %s, waiting for idle before task %s",
+				sessionID[:min(8, len(sessionID))], state, task.ID)
+			if !s.waitSessionIdle(ctx, sessionID, s.cronBusyWaitTimeout()) {
+				return nil, fmt.Errorf("cron session %s is %s; refusing overlapping prompt", sessionID, state)
+			}
+			log.Printf("scheduler: cron session %s became idle, proceeding with task %s",
+				sessionID[:min(8, len(sessionID))], task.ID)
 		}
 	}
 	response, err := s.opencodeClient.SendMessage(ctx, payload)
@@ -396,17 +610,8 @@ func (s *TaskScheduler) executeMonitoringTask(ctx context.Context, task *Task) (
 	}, nil
 }
 
-// sendResultToAdapter 发送结果到adapter
-func (s *TaskScheduler) sendResultToAdapter(ctx context.Context, task *Task) {
-	s.adaptersMu.RLock()
-	sender, ok := s.adapters[task.AdapterType]
-	s.adaptersMu.RUnlock()
-
-	if !ok {
-		log.Printf("scheduler: adapter '%s' not registered, cannot send result", task.AdapterType)
-		return
-	}
-
+// buildResultDelivery 把任务结果转换为可持久化的 adapter 投递计划。
+func (s *TaskScheduler) buildResultDelivery(task *Task) (resultDelivery, bool) {
 	// 格式化消息：添加任务标识和结果
 	var message string
 	if task.Type == TaskTypeCron {
@@ -422,11 +627,15 @@ func (s *TaskScheduler) sendResultToAdapter(ctx context.Context, task *Task) {
 				status = "取消"
 			}
 		}
+		completedAt := time.Now()
+		if task.CompletedAt != nil {
+			completedAt = *task.CompletedAt
+		}
 		message = fmt.Sprintf("🔔 定时任务执行%s\n\n📋 任务: %s\n🆔 任务ID: %s\n⏰ 完成时间: %s\n\n📝 执行结果:\n%s",
 			status,
 			taskName,
 			task.ID,
-			time.Now().Format("2006-01-02 15:04:05"),
+			completedAt.Format("2006-01-02 15:04:05"),
 			body,
 		)
 	} else {
@@ -446,7 +655,7 @@ func (s *TaskScheduler) sendResultToAdapter(ctx context.Context, task *Task) {
 
 		if !hasRecvID || receiveID == "" {
 			log.Printf("scheduler: feishu - no receive_id in metadata, cannot send result")
-			return
+			return resultDelivery{}, false
 		}
 
 		userID = receiveID
@@ -481,15 +690,44 @@ func (s *TaskScheduler) sendResultToAdapter(ctx context.Context, task *Task) {
 
 	if channel == "" {
 		log.Printf("scheduler: adapter '%s' - no channel configured, skipping result send", task.AdapterType)
-		return
+		return resultDelivery{}, false
 	}
 
-	err := sender.SendMessage(ctx, channel, userID, message)
-	if err != nil {
-		log.Printf("scheduler: failed to send result to adapter '%s': %v", task.AdapterType, err)
-	} else {
-		log.Printf("scheduler: result sent to adapter '%s' for task %s (channel: %s)", task.AdapterType, task.ID, channel[:min(20, len(channel))])
+	return resultDelivery{
+		AdapterType: task.AdapterType,
+		Channel:     channel,
+		UserID:      userID,
+		Message:     message,
+	}, true
+}
+
+func (s *TaskScheduler) sendDelivery(ctx context.Context, delivery resultDelivery) error {
+	s.adaptersMu.RLock()
+	sender, ok := s.adapters[delivery.AdapterType]
+	s.adaptersMu.RUnlock()
+	if !ok {
+		return fmt.Errorf("adapter %q not registered", delivery.AdapterType)
 	}
+
+	err := sender.SendMessage(ctx, delivery.Channel, delivery.UserID, delivery.Message)
+	if err != nil {
+		return fmt.Errorf("send via adapter %q: %w", delivery.AdapterType, err)
+	}
+	return nil
+}
+
+// sendResultToAdapter 立即发送结果到 adapter。
+func (s *TaskScheduler) sendResultToAdapter(ctx context.Context, task *Task) {
+	delivery, ok := s.buildResultDelivery(task)
+	if !ok {
+		return
+	}
+	if err := s.sendDelivery(ctx, delivery); err != nil {
+		log.Printf("scheduler: failed to send result to adapter '%s': %v", task.AdapterType, err)
+		return
+	}
+	log.Printf("scheduler: result sent to adapter '%s' for task %s (channel: %s)",
+		task.AdapterType, task.ID, delivery.Channel[:min(20, len(delivery.Channel))])
 }
 
 // invokeCallbacks 调用任务回调
@@ -669,6 +907,12 @@ func (s *TaskScheduler) GetCronSessionInfo(sessionID string) (*CronSessionInfo, 
 func (s *TaskScheduler) IsCronSession(sessionID string) bool {
 	_, ok := s.cronSessions.Load(sessionID)
 	return ok
+}
+
+// CronNotificationQuietAt reports whether cron-origin event delivery should be
+// suppressed at now. The final task result is queued by finishTask instead.
+func (s *TaskScheduler) CronNotificationQuietAt(now time.Time) bool {
+	return s.notifications.shouldDelay(now)
 }
 
 // CleanupCronSessions 清理过期的定时任务session映射

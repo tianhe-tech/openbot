@@ -1034,6 +1034,10 @@ func (h *Handler) onChatBotMessageReceived(ctx context.Context, data *chatbot.Bo
 		}
 	}
 
+	if reply, handled := h.handlePromptControl(ctx, userID, conversationID, content); handled {
+		return nil, chatbot.NewChatbotReplier().SimpleReplyText(ctx, data.SessionWebhook, []byte(reply))
+	}
+
 	// 先尝试把非命令文本当作“待确认问题”的直接回复（无需 /answer）。
 	// 仅对纯文本消息启用，避免图片/语音/文件等非文本消息被误当成权限或问题回复而提前消费。
 	isPlainTextMessage := msgType == "" || msgType == "text"
@@ -1052,11 +1056,6 @@ func (h *Handler) onChatBotMessageReceived(ctx context.Context, data *chatbot.Bo
 
 	if content == "/help" || content == "帮助" {
 		return h.handleHelp(ctx, data)
-	}
-
-	// Handle /abort command to abort running session
-	if content == "/abort" || content == "/stop" || content == "停止" {
-		return h.handleAbort(ctx, data, userID)
 	}
 
 	// Handle /retry command
@@ -1369,6 +1368,7 @@ func (h *Handler) onChatBotMessageReceived(ctx context.Context, data *chatbot.Bo
 		Content:         sendContent,
 		Agent:           agentName,
 		Streaming:       true,
+		ResultOnly:      true,
 		Attachments:     attachments,
 		Metadata:        metadata,
 	}, func(chunk string) error {
@@ -1807,7 +1807,16 @@ func (h *Handler) handleListSkills(ctx context.Context, data *chatbot.BotCallbac
 		return nil, err
 	}
 
-	customSkills := listCustomSkillsForDisplay(h.client.Directory())
+	var customSkills []customSkillItem
+	skills, skillErr := h.client.ListSkills(ctx)
+	if skillErr != nil {
+		log.Printf("opencode: skill catalog unavailable, using local discovery: %v", skillErr)
+		customSkills = listCustomSkillsForDisplay(h.client.Directory())
+	} else {
+		for _, skill := range skills {
+			customSkills = append(customSkills, customSkillItem{Name: skill.Name, Source: "OpenCode"})
+		}
+	}
 
 	// Build response message
 	var reply strings.Builder
@@ -2357,6 +2366,7 @@ func (h *Handler) handleHelp(ctx context.Context, data *chatbot.BotCallbackDataM
 /help 或 帮助 - 显示此帮助信息
 /skills 或 /agents - 查看可用的技能列表
 /abort 或 /stop - 中止正在运行的任务
+/skip - 跳过待回答的问题
 /refresh - 刷新技能缓存
 
 📊 会话管理：
@@ -2604,9 +2614,13 @@ func (h *Handler) handleAnswer(ctx context.Context, data *chatbot.BotCallbackDat
 	// 解析命令:
 	// 1) /answer <answer>
 	// 2) /answer <questionID> <answer>
+	sessionID, active := h.sessionForPromptChat(userID, data.ConversationId)
+	if !active {
+		return nil, replier.SimpleReplyText(ctx, data.SessionWebhook, []byte("❌ 当前聊天未找到活动的会话"))
+	}
 	parts := strings.Fields(content)
 	if len(parts) < 2 {
-		msg := h.buildPendingRequirementHint(userID)
+		msg := h.buildPendingRequirementHint(sessionID)
 		if msg == "" {
 			msg = "❌ 当前没有待确认问题。请先等待 OpenCode 提问后直接回复选项内容（如：1、允许、yes）。"
 		}
@@ -2619,12 +2633,6 @@ func (h *Handler) handleAnswer(ctx context.Context, data *chatbot.BotCallbackDat
 		questionID = parts[1]
 		answer = strings.Join(parts[2:], " ")
 	} else {
-		sessionID, ok := h.adapter.GetSessionForUser(userID)
-		if !ok {
-			_ = replier.SimpleReplyText(ctx, data.SessionWebhook, []byte("❌ 当前没有活跃会话，无法定位待确认问题"))
-			return nil, nil
-		}
-
 		if permission, ok := h.client.GetLatestPendingPermission(sessionID); ok {
 			questionID = permission.ID
 		} else if question, ok := h.client.GetLatestPendingQuestion(sessionID); ok {
@@ -2638,7 +2646,7 @@ func (h *Handler) handleAnswer(ctx context.Context, data *chatbot.BotCallbackDat
 
 	// 获取问题
 	question, ok := h.client.GetPendingQuestion(questionID)
-	if !ok {
+	if !ok || question.SessionID != sessionID {
 		msg := fmt.Sprintf("❌ 找不到问题 %s\n\n可能原因:\n• 问题已被回答\n• 问题ID不正确\n• 问题已过期", questionID)
 		_ = replier.SimpleReplyText(ctx, data.SessionWebhook, []byte(msg))
 		return nil, nil
@@ -2686,12 +2694,7 @@ func (h *Handler) handleAnswer(ctx context.Context, data *chatbot.BotCallbackDat
 	return nil, nil
 }
 
-func (h *Handler) buildPendingRequirementHint(userID string) string {
-	sessionID, ok := h.adapter.GetSessionForUser(userID)
-	if !ok {
-		return ""
-	}
-
+func (h *Handler) buildPendingRequirementHint(sessionID string) string {
 	if permission, ok := h.client.GetLatestPendingPermission(sessionID); ok {
 		return fmt.Sprintf("OpenCode 需要确认：\n%s\n\n请直接回复：允许 / 拒绝 / 始终允许", permission.Text)
 	}
@@ -2848,8 +2851,7 @@ func (h *Handler) handleQuickReply(ctx context.Context, data *chatbot.BotCallbac
 		return nil, err
 	}
 
-	// 获取用户的 session
-	sessionID, ok := h.adapter.GetSessionForUser(userID)
+	sessionID, ok := h.sessionForPromptChat(userID, data.ConversationId)
 	if !ok {
 		log.Printf("dingtalk: no session found for user %s when handling quick reply '%s'", userID, content)
 		return nil, nil // 没有session，让后续逻辑处理
@@ -2999,34 +3001,40 @@ func (h *Handler) handleQuickReply(ctx context.Context, data *chatbot.BotCallbac
 	return nil, nil
 }
 
-// handleAbort 处理中止命令
-func (h *Handler) handleAbort(ctx context.Context, data *chatbot.BotCallbackDataModel, userID string) ([]byte, error) {
-	replier := chatbot.NewChatbotReplier()
-
-	// 获取用户的session
+func (h *Handler) sessionForPromptChat(userID, conversationID string) (string, bool) {
 	sessionID, ok := h.adapter.GetSessionForUser(userID)
-	if !ok {
-		_ = replier.SimpleReplyText(ctx, data.SessionWebhook, []byte("❌ 未找到活动的会话"))
-		return nil, nil
+	if !ok || sessionID == "" || conversationID == "" {
+		return "", false
 	}
+	bound, found := h.client.GetSessionForThread(conversationID)
+	return sessionID, found && bound == sessionID
+}
 
-	// 检查session是否正在运行
-	if !h.client.IsSessionRunning(sessionID) {
-		_ = replier.SimpleReplyText(ctx, data.SessionWebhook, []byte("ℹ️ 当前没有正在运行的任务"))
-		return nil, nil
+func (h *Handler) handlePromptControl(ctx context.Context, userID, conversationID, content string) (string, bool) {
+	switch strings.TrimSpace(content) {
+	case "/skip":
+		if sessionID, ok := h.sessionForPromptChat(userID, conversationID); ok {
+			if question, pending := h.client.GetLatestPendingQuestion(sessionID); pending {
+				if err := h.client.RejectQuestion(ctx, question.ID); err != nil {
+					log.Printf("dingtalk: skip question: %v", err)
+					return "❌ 跳过问题失败，请重试", true
+				}
+				return "✅ 已提交跳过问题请求", true
+			}
+		}
+		return "当前聊天没有可跳过的问题。权限请回复「拒绝」。", true
+	case "/abort", "/stop", "停止":
+		sessionID, ok := h.sessionForPromptChat(userID, conversationID)
+		if !ok {
+			return "❌ 当前聊天未找到活动的会话", true
+		}
+		if err := h.client.AbortSession(ctx, sessionID); err != nil {
+			log.Printf("dingtalk: failed to abort session %s: %v", sessionID, err)
+			return "❌ 中止任务失败，请重试", true
+		}
+		return "✅ 已发送中止请求", true
 	}
-
-	// 中止session
-	log.Printf("dingtalk: aborting session %s for user %s", sessionID[:8], userID)
-	if err := h.client.AbortSession(ctx, sessionID); err != nil {
-		errMsg := fmt.Sprintf("❌ 中止任务失败: %v", err)
-		_ = replier.SimpleReplyText(ctx, data.SessionWebhook, []byte(errMsg))
-		log.Printf("dingtalk: failed to abort session %s: %v", sessionID, err)
-		return nil, err
-	}
-
-	_ = replier.SimpleReplyText(ctx, data.SessionWebhook, []byte("✅ 任务已中止"))
-	return nil, nil
+	return "", false
 }
 
 func (h *Handler) isTokenOverflowErrorChunk(chunk string) bool {
@@ -3236,12 +3244,15 @@ func (h *Handler) executeTokenOverflowDecision(ctx context.Context, userID, deci
 	// 使用流式模式重试，复用 AI Card 路径避免每个 delta 变成独立消息
 	preferAICard := h.shouldPreferAICardForOpenCodeReply()
 	sendRetryReply := func(msg string) error {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
 		if preferAICard {
-			return h.sendReplyWithAICardFallback(runCtx, state.SessionWebhook, state.ConversationType, state.ThreadID, state.UserID, msg)
+			return h.sendReplyWithAICardFallback(ctx, state.SessionWebhook, state.ConversationType, state.ThreadID, state.UserID, msg)
 		}
-		return h.sendReplyBySource(runCtx, state.SessionWebhook, state.ConversationType, state.ThreadID, state.UserID, msg)
+		return h.sendReplyBySource(ctx, state.SessionWebhook, state.ConversationType, state.ThreadID, state.UserID, msg)
 	}
 
+	var retryMu sync.Mutex
 	var retryBuf strings.Builder
 	var retryLastSent int
 	retryLastUpdate := time.Now()
@@ -3249,6 +3260,8 @@ func (h *Handler) executeTokenOverflowDecision(ctx context.Context, userID, deci
 	const retryMinChars = 300
 
 	retryCallback := func(chunk string) error {
+		retryMu.Lock()
+		defer retryMu.Unlock()
 		trimmed := strings.TrimSpace(chunk)
 		if trimmed == "" {
 			return nil
@@ -3265,15 +3278,10 @@ func (h *Handler) executeTokenOverflowDecision(ctx context.Context, userID, deci
 		if chunk == opencode.FlushSignal {
 			unsent := retryBuf.String()[retryLastSent:]
 			if len(unsent) > 0 {
-				if preferAICard {
-					// AI Card 路径会完整更新，跳过此处；由 streaming end 发送
-					log.Printf("dingtalk stream: retry flush: deferring %d bytes to AI Card final path", len(unsent))
+				if err := sendRetryReply(unsent); err != nil {
+					log.Printf("dingtalk stream: retry flush send failed: %v", err)
 				} else {
-					if err := sendRetryReply(unsent); err != nil {
-						log.Printf("dingtalk stream: retry flush send failed: %v", err)
-					} else {
-						retryLastSent = retryBuf.Len()
-					}
+					retryLastSent = retryBuf.Len()
 				}
 			}
 			return nil
@@ -3323,6 +3331,7 @@ func (h *Handler) executeTokenOverflowDecision(ctx context.Context, userID, deci
 		Content:         state.Content,
 		Agent:           state.Agent,
 		Streaming:       true,
+		ResultOnly:      true,
 		Attachments:     append([]opencode.Attachment(nil), state.Attachments...),
 		Metadata:        cloneStringMap(state.Metadata),
 	}, retryCallback)
@@ -3334,11 +3343,15 @@ func (h *Handler) executeTokenOverflowDecision(ctx context.Context, userID, deci
 	}
 
 	// 发送剩余未发送的缓冲内容
+	retryMu.Lock()
 	if unsent := retryBuf.String()[retryLastSent:]; len(unsent) > 0 {
 		if err := sendRetryReply(unsent); err != nil {
 			log.Printf("dingtalk stream: retry final send failed: %v", err)
+		} else {
+			retryLastSent = retryBuf.Len()
 		}
 	}
+	retryMu.Unlock()
 
 	if response.SessionID != "" {
 		h.adapter.MapUserToSession(state.UserID, response.SessionID)

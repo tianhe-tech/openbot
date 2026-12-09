@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"maps"
 	"strings"
 	"sync"
 )
@@ -25,6 +26,7 @@ type BidirectionalAdapter struct {
 	sender       MessageSender
 	userSessions sync.Map // map[userID]sessionID
 	sessionUsers sync.Map // map[sessionID]userID
+	sessionDataMu sync.Mutex
 	sessionData  sync.Map // map[sessionID]map[string]string - 存储session的额外数据（如webhook URL）
 }
 
@@ -49,14 +51,14 @@ func (a *BidirectionalAdapter) MapUserToSession(userID, sessionID string) {
 
 // MapSessionData stores additional data for a session (like webhook URL).
 func (a *BidirectionalAdapter) MapSessionData(sessionID, key, value string) {
+	a.sessionDataMu.Lock()
+	defer a.sessionDataMu.Unlock()
+	data := map[string]string{key: value}
 	if val, ok := a.sessionData.Load(sessionID); ok {
-		data := val.(map[string]string)
+		data = maps.Clone(val.(map[string]string))
 		data[key] = value
-		a.sessionData.Store(sessionID, data)
-	} else {
-		data := map[string]string{key: value}
-		a.sessionData.Store(sessionID, data)
 	}
+	a.sessionData.Store(sessionID, data)
 }
 
 // GetSessionData retrieves additional data for a session.

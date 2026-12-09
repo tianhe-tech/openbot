@@ -61,6 +61,12 @@ type Task struct {
 	Error             string                              `json:"error"`       // 错误信息
 	RetryCount        int                                 `json:"retry_count"` // 重试次数
 	MaxRetries        int                                 `json:"max_retries"` // 最大重试次数
+	// Timeout 覆盖调度器的默认任务超时；0 表示使用 TaskSchedulerConfig.TaskTimeout。
+	// cron 任务会把它压到不超过调度周期，避免"周期 5 分钟 × 超时 20 分钟"必然堆积。
+	Timeout time.Duration `json:"timeout,omitempty"`
+	// ShouldNotify 是可选钩子，返回 false 时 finishTask 跳过向 adapter 推送结果。
+	// cron 调度器用它实现"同一任务连续失败只通知一次"，避免每 5 分钟刷一条失败消息。
+	ShouldNotify func(status TaskStatus) bool `json:"-"`
 }
 
 // ScheduledTask 定时任务
@@ -85,8 +91,10 @@ type ScheduledTask struct {
 	LastRunStatus TaskStatus             `json:"last_run_status"` // 上次运行状态
 	LastRunResult string                 `json:"last_run_result"` // 上次运行结果
 	RunCount      int                    `json:"run_count"`       // 运行次数
-	CreatedAt     time.Time              `json:"created_at"`
-	UpdatedAt     time.Time              `json:"updated_at"`
+	// Timeout 覆盖该任务单次执行的超时；0 表示按调度周期自动推导。
+	Timeout   time.Duration `json:"timeout,omitempty"`
+	CreatedAt time.Time     `json:"created_at"`
+	UpdatedAt time.Time     `json:"updated_at"`
 }
 
 // TaskResult 任务执行结果

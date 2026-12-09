@@ -974,12 +974,12 @@ func (f *claimedForwarder) flush() {
 // event with "no session handler found" — which is exactly why a TUI session
 // never reached a chat adapter before.
 //
-// The handler is deliberately minimal: it forwards real answer text and
-// permission/question prompts, and drops the progress signals (thinking, tool,
-// step, todo, wait-hint) that adapters already suppress. Unlike the handler
-// created by SendMessageStreamingWithEvents, this one is NOT unregistered when a
-// turn completes — a claimed session is a long-lived mirror, so the handler
-// resets itself for the next turn instead.
+// The handler is deliberately minimal: it forwards real answer text, todo
+// progress and permission/question prompts, and drops the process signals
+// (thinking, tool, step, wait-hint) that adapters already suppress. Unlike the
+// handler created by SendMessageStreamingWithEvents, this one is NOT
+// unregistered when a turn completes — a claimed session is a long-lived
+// mirror, so the handler resets itself for the next turn instead.
 func (c *Client) attachClaimedSessionHandler(sessionID, channel, userID string) {
 	if existing, ok := c.claimedSessions.Load(sessionID); ok {
 		if claimed, ok := existing.(claimedSession); ok && claimed.Handler != nil {
@@ -991,7 +991,7 @@ func (c *Client) attachClaimedSessionHandler(sessionID, channel, userID string) 
 		}
 	}
 
-	payload := MessagePayload{Channel: channel, UserID: userID, SessionID: sessionID}
+	payload := MessagePayload{Channel: channel, UserID: userID, SessionID: sessionID, ResultOnly: true}
 	forwarder := &claimedForwarder{client: c, sessionID: sessionID}
 	var handler *StreamingSessionHandler
 
@@ -1010,8 +1010,15 @@ func (c *Client) attachClaimedSessionHandler(sessionID, channel, userID string) 
 		case strings.HasPrefix(chunk, ThinkingSignalPrefix),
 			strings.HasPrefix(chunk, ToolSignalPrefix),
 			strings.HasPrefix(chunk, StepSignalPrefix),
-			strings.HasPrefix(chunk, TodoSignalPrefix),
 			strings.HasPrefix(chunk, WaitHintSignalPrefix):
+			return nil
+		case strings.HasPrefix(chunk, TodoSignalPrefix):
+			// Todo progress is the user's task checklist, not intermediate
+			// reasoning: deliver it as its own message so it is not merged
+			// into the surrounding answer text.
+			forwarder.flush()
+			forwarder.write(strings.TrimPrefix(chunk, TodoSignalPrefix))
+			forwarder.flush()
 			return nil
 		case strings.HasPrefix(chunk, QuestionSignalPrefix):
 			// Permission and question prompts block the turn, so they must not
@@ -1165,6 +1172,9 @@ func (s *StreamingSessionHandler) resetForClaimedTurnLocked() {
 	s.completed = false
 	s.contentSent = false
 	s.lastContent = ""
+	s.resultMessageID = ""
+	s.resultText.Reset()
+	s.resultHasTool = false
 	s.receivedStepFinish = false
 	s.stepFinishTime = time.Time{}
 	s.waitingHintSent = false

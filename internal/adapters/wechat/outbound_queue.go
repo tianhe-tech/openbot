@@ -450,7 +450,7 @@ func (q *outboundTextQueue) EnqueueTextWithPriority(userID, sessionID, ctxToken,
 	// The check runs before the insert transaction because the pool holds a
 	// single connection (a query inside the tx would block on itself).
 	if len(chunks) == 1 && dedupEventTypes[eventType] {
-		dup, dupErr := q.hasRecentDuplicate(userID, eventType, chunks[0], now)
+		dup, dupErr := q.hasRecentDuplicate(userID, sessionID, ctxToken, eventType, chunks[0], now)
 		if dupErr != nil {
 			return dupErr
 		}
@@ -831,14 +831,30 @@ func (q *outboundTextQueue) parkItem(id int64) error {
 
 // hasRecentDuplicate reports whether an identical, still-active notice is
 // already queued for this user (see dedupEventTypes / dedupWindow).
-func (q *outboundTextQueue) hasRecentDuplicate(userID, eventType, content string, nowMillis int64) (bool, error) {
+func (q *outboundTextQueue) hasRecentDuplicate(userID, sessionID, ctxToken, eventType, content string, nowMillis int64) (bool, error) {
 	cutoff := nowMillis - dedupWindow.Milliseconds()
+	if eventType == "question" && ctxToken != "" {
+		// A new inbound context can unblock a prompt already in backoff.
+		result, err := q.db.Exec(`UPDATE wechat_outbound_queue
+			SET context_token = ?, next_attempt_at = ?, attempts = 0
+			WHERE user_id = ? AND session_id = ? AND event_type = ? AND content = ?
+			  AND parked = 0 AND created_at >= ? AND context_token <> ?`,
+			ctxToken, nowMillis, userID, sessionID, eventType, content, cutoff, ctxToken)
+		if err != nil {
+			return false, fmt.Errorf("wechat: refresh queued prompt context: %w", err)
+		}
+		n, err := result.RowsAffected()
+		if err != nil || n > 0 {
+			return n > 0, err
+		}
+	}
 	row := q.db.QueryRow(`
 		SELECT 1
 		FROM wechat_outbound_queue
 		WHERE user_id = ? AND event_type = ? AND content = ? AND parked = 0 AND created_at >= ?
+		  AND (event_type <> 'question' OR session_id = ?)
 		LIMIT 1
-	`, userID, eventType, content, cutoff)
+	`, userID, eventType, content, cutoff, sessionID)
 	var one int
 	if err := row.Scan(&one); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {

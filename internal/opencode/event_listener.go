@@ -29,6 +29,9 @@ type StreamingSessionHandler struct {
 	callback           StreamCallback
 	eventCallback      StreamEventCallback
 	lastContent        string
+	resultMessageID    string
+	resultText         strings.Builder
+	resultHasTool      bool
 	lastUpdateTime     time.Time
 	lastEventTime      time.Time // 最后一次收到SSE事件的时间
 	lastEventType      string    // 最后一次收到的事件类型
@@ -156,6 +159,9 @@ func NewStreamingSessionHandlerWithModel(sessionID string, callback StreamCallba
 // flushes — so nearly every message produced the hint and users learned to
 // ignore it. A turn never gets more than one hint.
 func (s *StreamingSessionHandler) startWaitingHintTimer() {
+	if s.payload.ResultOnly {
+		return
+	}
 	if s.waitingTimer != nil {
 		s.waitingTimer.Stop()
 	}
@@ -272,6 +278,17 @@ func isProgressSignal(chunk string) bool {
 		strings.HasPrefix(chunk, StepSignalPrefix)
 }
 
+// resultOnlySuppressed reports whether a callback chunk must be dropped when
+// the caller asked for results only (MessagePayload.ResultOnly).
+//
+// Thinking, tool and step output is model process noise, and the wait hint is a
+// keep-alive that the adapters no longer surface. Todo progress is deliberately
+// NOT suppressed: it is the user's task checklist, not intermediate reasoning,
+// so it is still delivered (adapters enqueue it as a normal-priority message).
+func resultOnlySuppressed(chunk string) bool {
+	return isProgressSignal(chunk) || strings.HasPrefix(chunk, WaitHintSignalPrefix)
+}
+
 // NewEventDispatcher creates a new event dispatcher.
 func NewEventDispatcher() *EventDispatcher {
 	return &EventDispatcher{
@@ -335,7 +352,17 @@ func (s *StreamingSessionHandler) HandleEvent(ctx context.Context, event *openco
 			}
 			return "(not found in event)"
 		}(),
-		s.sessionID[:8])
+		s.sessionID[:min(8, len(s.sessionID))])
+
+	if isPendingPromptTerminalEvent(eventType) {
+		if candidateSessionID == s.sessionID && s.client != nil &&
+			s.client.cleanupPendingPromptEvent(event, s.sessionID) && !s.client.hasPendingPrompts(s.sessionID) {
+			s.pendingQuestionSince = time.Time{}
+			s.pendingQuestionSent = false
+			s.pendingQuestionReminders = 0
+		}
+		return nil
+	}
 
 	if s.completed {
 		// A long-lived handler (a claimed session) is never unregistered, so a
@@ -379,6 +406,7 @@ func (s *StreamingSessionHandler) HandleEvent(ctx context.Context, event *openco
 						ID        string `json:"id"`
 						MessageID string `json:"messageID"`
 						Type      string `json:"type"`
+						Reason    string `json:"reason"`
 						Tokens    struct {
 							Input  int `json:"input"`
 							Output int `json:"output"`
@@ -400,6 +428,13 @@ func (s *StreamingSessionHandler) HandleEvent(ctx context.Context, event *openco
 				}
 				if partMeta2.Properties.Part.MessageID != "" {
 					s.lastAssistantMessageID = partMeta2.Properties.Part.MessageID
+				}
+				part := partMeta2.Properties.Part
+				if s.payload.ResultOnly && role != "user" && (part.Type == "tool" || (part.Type == "step-finish" && part.Reason == "tool-calls")) {
+					if part.MessageID == "" || s.assistantMessageIDFromEvent(event) != "" {
+						s.selectResultMessage(part.MessageID)
+						s.resultHasTool = true
+					}
 				}
 				if partMeta2.Properties.Part.Type == "step-finish" {
 					s.receivedStepFinish = true
@@ -454,6 +489,13 @@ func (s *StreamingSessionHandler) HandleEvent(ctx context.Context, event *openco
 		// 注意：extractContentFromEvent 内部会更新 partTextCache，但只有 callback 成功后
 		// 才能认为内容已送达；若 callback 失败则需由后续快照重新补发
 		incremental, partID, newCacheText := s.extractContentFromEvent(event)
+		if s.payload.ResultOnly && incremental != "" {
+			if !isProgressSignal(incremental) {
+				s.bufferResultText(s.assistantMessageIDFromEvent(event), incremental)
+			}
+			s.lastUpdateTime = time.Now()
+			break
+		}
 		if incremental != "" {
 			if err := s.callback(incremental); err != nil {
 				log.Printf("opencode: streaming callback error: %v", err)
@@ -485,24 +527,6 @@ func (s *StreamingSessionHandler) HandleEvent(ctx context.Context, event *openco
 			}
 			s.lastUpdateTime = time.Now()
 		}
-
-	case "question.answered", "permission.answered":
-		// 用户已回答问题或权限请求
-		s.pendingQuestionSince = time.Time{}
-		s.pendingQuestionSent = false
-		s.pendingQuestionReminders = 0
-		// 清理本地缓存的权限/问题（防止级联自动清理后残留过期条目）
-		s.cleanupPendingQuestionFromEvent(event)
-		log.Printf("opencode: %s event processed for session %s", eventType, s.sessionID[:8])
-
-	case "permission.replied":
-		// 权限已确认（兼容性事件）
-		s.pendingQuestionSince = time.Time{}
-		s.pendingQuestionSent = false
-		s.pendingQuestionReminders = 0
-		// 清理本地缓存的权限/问题（防止级联自动清理后残留过期条目）
-		s.cleanupPendingQuestionFromEvent(event)
-		log.Printf("opencode: %s event processed for session %s", eventType, s.sessionID[:8])
 
 	case "question.asked", "permission.asked":
 		if s.payload.ForegroundOnly {
@@ -583,6 +607,7 @@ func (s *StreamingSessionHandler) HandleEvent(ctx context.Context, event *openco
 			log.Printf("opencode: ignoring session.idle during server-side compaction for session %s", s.sessionID[:min(8, len(s.sessionID))])
 			return nil
 		}
+		s.deliverResultLocked()
 		s.completed = true
 		s.notifyCompletion()
 		log.Printf("opencode: 🏁 streaming session completed (session=%s, contentSent=%t, lastContentLen=%d)",
@@ -753,7 +778,14 @@ func (s *StreamingSessionHandler) HandleEvent(ctx context.Context, event *openco
 				// 必须在 callback 成功后才更新 partTextCache；
 				// 若先更新缓存再调 callback，一旦 callback 失败，
 				// 后续 message.part.updated 快照 delta=0 会永久丢丢内容。
-				if err := s.callback(delta); err != nil {
+				if s.payload.ResultOnly {
+					s.bufferResultText(d.Properties.MessageID, delta)
+					if partID != "" {
+						existing, _ := s.partTextCache.Load(partID)
+						text, _ := existing.(string)
+						s.partTextCache.Store(partID, text+delta)
+					}
+				} else if err := s.callback(delta); err != nil {
 					log.Printf("opencode: message.part.delta callback error: %v", err)
 					// 不更新缓存：让下一个 message.part.updated 快照把这部分内容补发
 				} else {
@@ -1311,8 +1343,18 @@ func (s *StreamingSessionHandler) extractQuestionFromEvent(event *opencode.Event
 	return s.extractNormalQuestion(jsonData)
 }
 
+// ExtractPermissionQuestion 从 permission.asked 事件 JSON 中提取权限请求。
+// 这是包级导出入口，供 gateway 等外部包复用同一套解析逻辑。
+func ExtractPermissionQuestion(jsonData string) (*Question, string) {
+	return extractPermissionQuestionJSON(jsonData, "")
+}
+
 // extractPermissionQuestion 从 permission.asked 事件中提取权限请求
 func (s *StreamingSessionHandler) extractPermissionQuestion(jsonData string) (*Question, string) {
+	return extractPermissionQuestionJSON(jsonData, s.sessionID)
+}
+
+func extractPermissionQuestionJSON(jsonData, fallbackSessionID string) (*Question, string) {
 	// permission.asked 事件结构：
 	// {"type":"permission.asked","properties":{"id":"per_xxx","sessionID":"ses_xxx",
 	//   "permission":"external_directory","patterns":["path/*"],
@@ -1346,6 +1388,11 @@ func (s *StreamingSessionHandler) extractPermissionQuestion(jsonData string) (*Q
 	if props.ID == "" {
 		log.Printf("opencode: permission.asked event missing id")
 		return nil, ""
+	}
+
+	sessionID := props.SessionID
+	if sessionID == "" {
+		sessionID = fallbackSessionID
 	}
 
 	// 构造用户友好的权限描述
@@ -1383,7 +1430,7 @@ func (s *StreamingSessionHandler) extractPermissionQuestion(jsonData string) (*Q
 	// 使用权限事件的原始 ID
 	question := &Question{
 		ID:           props.ID, // 使用原始权限 ID
-		SessionID:    props.SessionID,
+		SessionID:    sessionID,
 		MessageID:    props.Tool.MessageID,
 		Text:         questionText,
 		Options:      []string{"允许", "拒绝", "始终允许"},
@@ -1406,40 +1453,63 @@ func (s *StreamingSessionHandler) extractPermissionQuestion(jsonData string) (*Q
 	return question, msg
 }
 
-// cleanupPendingQuestionFromEvent extracts the question/permission ID from a
-// permission.answered, permission.replied, or question.answered event and
-// removes it from the client's pending questions map. This prevents stale
-// entries when the opencode server auto-clears related permissions (e.g. an
-// "always" answer for one permission cascades to clear other permissions for
-// the same directory, but the gateway's local cache would otherwise retain
-// those stale entries indefinitely).
-func (s *StreamingSessionHandler) cleanupPendingQuestionFromEvent(event *opencode.EventListResponse) {
-	if event == nil || s.client == nil {
-		return
+func isPendingPromptTerminalEvent(eventType string) bool {
+	switch eventType {
+	case "question.answered", "question.replied", "question.rejected", "permission.answered", "permission.replied":
+		return true
 	}
-	jsonData := event.JSON.RawJSON()
-	if jsonData == "" {
-		return
+	return false
+}
+
+func (c *Client) cleanupPendingPromptEvent(event *opencode.EventListResponse, sessionID string) bool {
+	if sessionID == "" {
+		return false
 	}
-	// permission.replied / permission.answered / question.answered events have
-	// the same structure as their "asked" counterparts: {"properties":{"id":"per_xxx",...}}
 	var wrapper struct {
 		Properties struct {
-			ID string `json:"id"`
+			RequestID string `json:"requestID"`
+			ID        string `json:"id"`
 		} `json:"properties"`
 	}
-	if err := json.Unmarshal([]byte(jsonData), &wrapper); err != nil {
-		return
+	if err := json.Unmarshal([]byte(event.JSON.RawJSON()), &wrapper); err != nil {
+		return false
 	}
-	if wrapper.Properties.ID != "" {
-		s.client.DeletePendingQuestion(wrapper.Properties.ID)
-		log.Printf("opencode: cleaned up pending question/permission %s after %s event for session %s",
-			wrapper.Properties.ID, event.Type, s.sessionID[:8])
+	id := wrapper.Properties.RequestID
+	if id == "" {
+		id = wrapper.Properties.ID
 	}
+	if id == "" {
+		return false
+	}
+	c.pendingQuestionsMu.Lock()
+	defer c.pendingQuestionsMu.Unlock()
+	if value, ok := c.pendingQuestions.Load(id); ok && value.(*Question).SessionID != sessionID {
+		return false
+	}
+	c.pendingQuestions.Delete(id)
+	// Invalidate any in-flight list snapshot that may still contain the request.
+	c.pendingQuestionsRevision++
+	return true
+}
+
+func (c *Client) hasPendingPrompts(sessionID string) bool {
+	_, permission := c.GetLatestPendingPermission(sessionID)
+	_, question := c.GetLatestPendingQuestion(sessionID)
+	return permission || question
+}
+
+// ExtractNormalQuestion 从 question.asked 事件 JSON 中提取普通问题。
+// 这是包级导出入口，供 gateway 等外部包复用同一套解析逻辑（含 questions[] 新格式）。
+func ExtractNormalQuestion(jsonData string) (*Question, string) {
+	return extractNormalQuestionJSON(jsonData, "")
 }
 
 // extractNormalQuestion 从 question.asked 事件中提取普通问题
 func (s *StreamingSessionHandler) extractNormalQuestion(jsonData string) (*Question, string) {
+	return extractNormalQuestionJSON(jsonData, s.sessionID)
+}
+
+func extractNormalQuestionJSON(jsonData, fallbackSessionID string) (*Question, string) {
 	// question.asked 事件结构：
 	// {"type":"question.asked","properties":{
 	//   "id":"que_xxx","sessionID":"ses_xxx",
@@ -1495,7 +1565,7 @@ func (s *StreamingSessionHandler) extractNormalQuestion(jsonData string) (*Quest
 	messageID := props.Tool.MessageID
 	sessionID := props.SessionID
 	if sessionID == "" {
-		sessionID = s.sessionID
+		sessionID = fallbackSessionID
 	}
 
 	// 处理新格式：questions 数组
@@ -1948,6 +2018,36 @@ const WaitHintSignalPrefix = "\x00waithint:"
 // TodoAutoPushInterval controls minimum interval between auto todo updates.
 const TodoAutoPushInterval = 5 * time.Second
 
+func (s *StreamingSessionHandler) selectResultMessage(messageID string) {
+	if messageID != "" && messageID != s.resultMessageID {
+		s.resultMessageID = messageID
+		s.resultText.Reset()
+		s.resultHasTool = false
+	}
+}
+
+func (s *StreamingSessionHandler) bufferResultText(messageID, text string) {
+	s.selectResultMessage(messageID)
+	s.resultText.WriteString(text)
+}
+
+func (s *StreamingSessionHandler) deliverResultLocked() {
+	if !s.payload.ResultOnly || s.failedTurn || s.resultHasTool {
+		return
+	}
+	text := s.resultText.String()
+	if strings.TrimSpace(text) == "" {
+		return
+	}
+	if err := s.callback(text); err != nil {
+		log.Printf("opencode: final result callback failed for session %s: %v", s.sessionID, err)
+		return
+	}
+	s.lastContent = text
+	s.contentSent = true
+	s.emitEventFromChunk(text)
+}
+
 func (s *StreamingSessionHandler) notifyCompletion() {
 	s.stopWaitingTimer()
 
@@ -2007,6 +2107,9 @@ func (s *StreamingSessionHandler) ResetForNewPrompt() {
 	s.completed = false
 	s.contentSent = false
 	s.lastContent = ""
+	s.resultMessageID = ""
+	s.resultText.Reset()
+	s.resultHasTool = false
 	s.receivedStepFinish = false
 	s.stepFinishTime = time.Time{}
 	s.waitingHintSent = false

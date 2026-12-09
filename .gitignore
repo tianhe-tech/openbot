@@ -25,6 +25,11 @@ Thumbs.db
 # Logs
 *.log
 
+# Runtime cron state. These files contain live user/channel identifiers and may
+# contain temporary session webhooks, so they must stay local to the deployment.
+cron_tasks.json
+cron_notifications.json
+
 # Environment variables
 .env
 .env.local

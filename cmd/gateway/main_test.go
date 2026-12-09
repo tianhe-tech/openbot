@@ -12,6 +12,7 @@ import (
 
 	"github.com/user/opencode-gateway/internal/config"
 	"github.com/user/opencode-gateway/internal/memstore"
+	"github.com/user/opencode-gateway/internal/opencode"
 )
 
 func TestMemoryMCPRegistrationDefaultsToDisabled(t *testing.T) {
@@ -146,5 +147,50 @@ func TestWriterOptionsComeFromConfig(t *testing.T) {
 	}
 	if got.BatchDelay != 3*time.Millisecond || got.CommitTimeout != 5*time.Second {
 		t.Fatalf("timing settings not applied: %+v", got)
+	}
+}
+
+func TestCronAutoAnswerSelectsFirstOptionPerQuestion(t *testing.T) {
+	question := &opencode.Question{
+		ID: "que_multi",
+		Questions: []opencode.QuestionItem{
+			{Question: "q1", Options: []opencode.QuestionOption{{Label: "A"}, {Label: "B"}}},
+			{Question: "q2", Options: []opencode.QuestionOption{{Label: "C"}}},
+		},
+	}
+	if got := cronAutoAnswer(question); got != "1;1" {
+		t.Fatalf("multi-question answer = %q, want %q", got, "1;1")
+	}
+}
+
+func TestCronAutoAnswerFallsBackToSimpleOptions(t *testing.T) {
+	question := &opencode.Question{ID: "que_simple", Options: []string{"是", "否"}}
+	if got := cronAutoAnswer(question); got != "是" {
+		t.Fatalf("simple answer = %q", got)
+	}
+}
+
+func TestCronAutoAnswerApprovesPermissions(t *testing.T) {
+	question := &opencode.Question{ID: "per_1", IsPermission: true}
+	if got := cronAutoAnswer(question); got != "允许" {
+		t.Fatalf("permission answer = %q", got)
+	}
+}
+
+func TestCronAutoAnswerRejectsUnanswerableQuestion(t *testing.T) {
+	question := &opencode.Question{
+		ID:        "que_no_options",
+		Questions: []opencode.QuestionItem{{Question: "free text?"}},
+	}
+	if got := cronAutoAnswer(question); got != "" {
+		t.Fatalf("unanswerable question produced %q", got)
+	}
+}
+
+func TestExtractQuestionFromEventJSONHandlesQuestionsArray(t *testing.T) {
+	event := `{"type":"question.asked","properties":{"id":"que_1","sessionID":"ses_1","questions":[{"question":"选哪个？","options":[{"label":"A"}]}]}}`
+	question, _ := extractQuestionFromEventJSON(event)
+	if question == nil || question.Text != "选哪个？" || len(question.Options) != 1 {
+		t.Fatalf("questions[] event = %+v", question)
 	}
 }
